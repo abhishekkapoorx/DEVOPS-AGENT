@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 import os
 import secrets
 from typing import Any
 
-from fastapi import APIRouter, Depends, Form, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from agent_server.alertmanager_manifests import helm_values, kustomize_bundle, operator_manifest
 from agent_server.auth_sessions import AuthSessionService, AuthenticatedUser
@@ -105,13 +106,30 @@ def create_settings_router(
             )
         return secret_repository
 
-    async def report_data(user_id: str) -> list[dict[str, Any]]:
+    async def report_data(
+        user_id: str,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> list[dict[str, Any]]:
+        statement = select(InvestigationRow).where(
+            InvestigationRow.owner_user_id == user_id
+        )
+        if start_date is not None:
+            statement = statement.where(
+                InvestigationRow.first_seen_at
+                >= datetime.combine(start_date, time.min, tzinfo=timezone.utc)
+            )
+        if end_date is not None:
+            statement = statement.where(
+                InvestigationRow.first_seen_at
+                < datetime.combine(
+                    end_date + timedelta(days=1), time.min, tzinfo=timezone.utc
+                )
+            )
         async with sessions() as session:
             rows = (
                 await session.scalars(
-                    select(InvestigationRow)
-                    .where(InvestigationRow.owner_user_id == user_id)
-                    .order_by(InvestigationRow.updated_at.desc())
+                    statement.order_by(InvestigationRow.first_seen_at.desc())
                 )
             ).all()
         return [
@@ -131,6 +149,47 @@ def create_settings_router(
             }
             for row in rows
         ]
+
+    def group_report_data(
+        investigations: list[dict[str, Any]], group_by: str
+    ) -> list[dict[str, Any]]:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for item in investigations:
+            first_seen = datetime.fromisoformat(item["first_seen_at"])
+            if group_by == "week":
+                iso_week = first_seen.isocalendar()
+                label = f"{iso_week.year}-W{iso_week.week:02d}"
+            elif group_by == "month":
+                label = first_seen.strftime("%Y-%m")
+            elif group_by == "none":
+                label = "All matching investigations"
+            else:
+                label = first_seen.date().isoformat()
+            grouped.setdefault(label, []).append(item)
+        return [{"label": label, "investigations": items} for label, items in grouped.items()]
+
+    async def delete_investigation(investigation_id: str, user_id: str) -> None:
+        async with sessions() as session:
+            investigation = await session.scalar(
+                select(InvestigationRow)
+                .where(
+                    InvestigationRow.id == investigation_id,
+                    InvestigationRow.owner_user_id == user_id,
+                )
+                .with_for_update()
+            )
+            if investigation is None:
+                raise HTTPException(status_code=404, detail="Investigation not found")
+            if investigation.status == "running":
+                raise HTTPException(
+                    status_code=409,
+                    detail="A running investigation cannot be deleted",
+                )
+            await session.execute(
+                delete(AlertRow).where(AlertRow.investigation_id == investigation_id)
+            )
+            await session.delete(investigation)
+            await session.commit()
 
     async def integration_data(user_id: str) -> list[dict[str, Any]]:
         store = require_secret_store()
@@ -408,12 +467,37 @@ def create_settings_router(
         return {"id": row.id, "provider": row.provider, "name": row.name, "masked": mask_secret(body.value)}
 
     @router.get("/investigations", include_in_schema=False)
-    async def investigations_page(request: Request, user: AuthenticatedUser = Depends(browser_user)):
+    async def investigations_page(
+        request: Request,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        group_by: str = "day",
+        user: AuthenticatedUser = Depends(browser_user),
+    ):
+        if start_date and end_date and start_date > end_date:
+            raise HTTPException(status_code=422, detail="Start date must not be after end date")
+        if group_by not in {"day", "week", "month", "none"}:
+            raise HTTPException(status_code=422, detail="Unsupported investigation grouping")
+        investigations = await report_data(user.user_id, start_date, end_date)
         return templates.TemplateResponse(
             request=request,
             name="investigations.html",
-            context={"title": "Investigations", "investigations": await report_data(user.user_id)},
+            context={
+                "title": "Investigations",
+                "groups": group_report_data(investigations, group_by),
+                "start_date": start_date.isoformat() if start_date else "",
+                "end_date": end_date.isoformat() if end_date else "",
+                "group_by": group_by,
+            },
         )
+
+    @router.post("/investigations/{investigation_id}/delete", include_in_schema=False)
+    async def delete_investigation_page(
+        investigation_id: str,
+        user: AuthenticatedUser = Depends(browser_user),
+    ):
+        await delete_investigation(investigation_id, user.user_id)
+        return RedirectResponse("/investigations", status_code=status.HTTP_303_SEE_OTHER)
 
     @router.get("/investigations/{investigation_id}", include_in_schema=False)
     async def investigation_page(
@@ -427,8 +511,14 @@ def create_settings_router(
         return templates.TemplateResponse(request=request, name="investigation.html", context={"title": "Investigation report", "report": report})
 
     @router.get("/v1/investigations")
-    async def list_investigations(user: AuthenticatedUser = Depends(current_user)):
-        return await report_data(user.user_id)
+    async def list_investigations(
+        start_date: date | None = None,
+        end_date: date | None = None,
+        user: AuthenticatedUser = Depends(current_user),
+    ):
+        if start_date and end_date and start_date > end_date:
+            raise HTTPException(status_code=422, detail="Start date must not be after end date")
+        return await report_data(user.user_id, start_date, end_date)
 
     async def get_report(investigation_id: str, user_id: str) -> dict[str, Any] | None:
         async with sessions() as session:
@@ -475,6 +565,13 @@ def create_settings_router(
         if report is None:
             raise HTTPException(status_code=404, detail="Investigation not found")
         return report
+
+    @router.delete("/v1/investigations/{investigation_id}")
+    async def delete_investigation_json(
+        investigation_id: str, user: AuthenticatedUser = Depends(current_user)
+    ):
+        await delete_investigation(investigation_id, user.user_id)
+        return {"deleted": True}
 
     return router
 

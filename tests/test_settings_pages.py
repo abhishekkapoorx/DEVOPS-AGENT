@@ -1,13 +1,19 @@
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import delete
 
 from agent_server.api.settings import create_settings_router
 from agent_server.auth import issue_access_token
 from agent_server.auth_sessions import AuthSessionService
-from tests.test_auth_sessions import MemoryAuthRepository
+from agent_server.persistence.postgres import AlertRow, InvestigationRow
+
+
+class MemoryAuthRepository:
+    pass
 
 
 class FakeSecretRepository:
@@ -126,3 +132,160 @@ def test_settings_page_redirects_unauthenticated_users_to_login():
 
     assert response.status_code == 303
     assert response.headers["location"] == "/login"
+
+
+class FakeInvestigationSession:
+    def __init__(self, rows):
+        self.rows = rows
+        self.statements = []
+        self.deleted = []
+        self.commits = 0
+
+    def __call__(self):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+    async def scalars(self, statement):
+        self.statements.append(statement)
+        return SimpleNamespace(all=lambda: self.rows)
+
+    async def scalar(self, statement):
+        self.statements.append(statement)
+        compiled = statement.compile()
+        owner = compiled.params.get("owner_user_id_1")
+        investigation_id = compiled.params.get("id_1")
+        return next(
+            (
+                row
+                for row in self.rows
+                if row.owner_user_id == owner and row.id == investigation_id
+            ),
+            None,
+        )
+
+    async def execute(self, statement):
+        self.statements.append(statement)
+        return SimpleNamespace()
+
+    async def delete(self, row):
+        self.deleted.append(row)
+
+    async def commit(self):
+        self.commits += 1
+
+
+def _investigation_row(
+    *,
+    investigation_id="inv-1",
+    owner_user_id="user-1",
+    first_seen_at=datetime(2026, 3, 2, tzinfo=timezone.utc),
+    status="completed",
+):
+    return SimpleNamespace(
+        id=investigation_id,
+        owner_user_id=owner_user_id,
+        alertname="KubePodCrashLooping",
+        status=status,
+        namespace="default",
+        workload="checkoutservice",
+        severity="critical",
+        occurrence_count=1,
+        first_seen_at=first_seen_at,
+        last_seen_at=first_seen_at,
+        resolved_at=None,
+        result={},
+        verifier_report={},
+    )
+
+
+def _investigation_client(rows):
+    auth = AuthSessionService(
+        repository=MemoryAuthRepository(),
+        approval_provider=object(),
+        access_token_secret="test-secret",
+    )
+    session = FakeInvestigationSession(rows)
+    app = FastAPI()
+    app.include_router(
+        create_settings_router(
+            sessions=session,
+            secret_repository=FakeSecretRepository(),
+            auth_service=auth,
+            template_dir=Path("agent_server/templates"),
+        )
+    )
+    client = TestClient(
+        app,
+        cookies={"devops_access_token": issue_access_token("test-secret", "user-1")},
+    )
+    return client, session
+
+
+def test_investigations_page_filters_dates_and_groups_by_week():
+    rows = [
+        _investigation_row(
+            investigation_id="inv-march-2",
+            first_seen_at=datetime(2026, 3, 2, tzinfo=timezone.utc),
+        ),
+        _investigation_row(
+            investigation_id="inv-march-9",
+            first_seen_at=datetime(2026, 3, 9, tzinfo=timezone.utc),
+        ),
+    ]
+    client, session = _investigation_client(rows)
+
+    response = client.get(
+        "/investigations?start_date=2026-03-01&end_date=2026-03-10&group_by=week"
+    )
+
+    assert response.status_code == 200
+    assert "2026-W10" in response.text
+    assert "2026-W11" in response.text
+    compiled = session.statements[0].compile()
+    assert datetime(2026, 3, 1, tzinfo=timezone.utc) in compiled.params.values()
+    assert datetime(2026, 3, 11, tzinfo=timezone.utc) in compiled.params.values()
+
+
+def test_investigation_delete_is_owner_scoped_and_removes_linked_alerts():
+    client, session = _investigation_client([_investigation_row()])
+
+    response = client.post("/investigations/inv-1/delete", follow_redirects=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/investigations"
+    assert len(session.deleted) == 1
+    assert session.deleted[0].id == "inv-1"
+    assert session.commits == 1
+    assert any(
+        isinstance(statement, type(delete(AlertRow)))
+        for statement in session.statements
+    )
+    select_statement = session.statements[0].compile()
+    assert "user-1" in select_statement.params.values()
+
+
+def test_investigation_delete_cannot_delete_another_users_report():
+    client, session = _investigation_client(
+        [_investigation_row(owner_user_id="user-2")]
+    )
+
+    response = client.delete("/v1/investigations/inv-1")
+
+    assert response.status_code == 404
+    assert session.deleted == []
+    assert session.commits == 0
+
+
+def test_running_investigation_cannot_be_deleted():
+    client, session = _investigation_client([_investigation_row(status="running")])
+
+    response = client.delete("/v1/investigations/inv-1")
+
+    assert response.status_code == 409
+    assert session.deleted == []
+    assert session.commits == 0

@@ -15,9 +15,9 @@ from pydantic import BaseModel
 
 @dataclass(frozen=True)
 class LLMBudget:
-    max_tokens: int = 2_000
+    max_tokens: int = 8_000
     max_cost_usd: float = 0.25
-    timeout_seconds: float = 30
+    timeout_seconds: float = 90
 
 
 @dataclass(frozen=True)

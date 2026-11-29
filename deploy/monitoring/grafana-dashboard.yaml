@@ -1,0 +1,94 @@
+# Minimal Grafana dashboard for the Online Boutique incident scenarios.
+# The Grafana sidecar picks up any ConfigMap labelled grafana_dashboard.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: incident-lab-dashboard
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+data:
+  incident-lab.json: |
+    {
+      "uid": "incident-lab",
+      "title": "Incident Lab - Online Boutique",
+      "tags": ["incident-lab", "boutique"],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "5s",
+      "time": {"from": "now-15m", "to": "now"},
+      "panels": [
+        {
+          "id": 1,
+          "type": "stat",
+          "title": "Crash looping pods",
+          "gridPos": {"h": 6, "w": 6, "x": 0, "y": 0},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(kube_pod_container_status_waiting_reason{namespace=~\"default|boutique\",reason=\"CrashLoopBackOff\"})"
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "type": "stat",
+          "title": "OOMKilled containers",
+          "gridPos": {"h": 6, "w": 6, "x": 6, "y": 0},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(kube_pod_container_status_last_terminated_reason{namespace=~\"default|boutique\",reason=\"OOMKilled\"})"
+            }
+          ]
+        },
+        {
+          "id": 3,
+          "type": "stat",
+          "title": "Not-ready pods",
+          "gridPos": {"h": 6, "w": 6, "x": 12, "y": 0},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(kube_pod_status_ready{namespace=~\"default|boutique\",condition=\"false\"} == 1)"
+            }
+          ]
+        },
+        {
+          "id": 4,
+          "type": "stat",
+          "title": "Services with no endpoints",
+          "gridPos": {"h": 6, "w": 6, "x": 18, "y": 0},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(kube_endpoint_address_available{namespace=~\"default|boutique\"} == 0)"
+            }
+          ]
+        },
+        {
+          "id": 5,
+          "type": "timeseries",
+          "title": "Scenario signals (15m)",
+          "gridPos": {"h": 10, "w": 24, "x": 0, "y": 6},
+          "targets": [
+            {
+              "refId": "A",
+              "legendFormat": "crashloop {{pod}}",
+              "expr": "sum by (namespace, pod) (kube_pod_container_status_waiting_reason{namespace=~\"default|boutique\",reason=\"CrashLoopBackOff\"})"
+            },
+            {
+              "refId": "B",
+              "legendFormat": "OOM {{pod}}",
+              "expr": "sum by (namespace, pod) (kube_pod_container_status_last_terminated_reason{namespace=~\"default|boutique\",reason=\"OOMKilled\"})"
+            },
+            {
+              "refId": "C",
+              "legendFormat": "no endpoints {{endpoint}}",
+              "expr": "sum by (namespace, endpoint) (kube_endpoint_address_available{namespace=~\"default|boutique\"} == 0)"
+            }
+          ]
+        }
+      ]
+    }

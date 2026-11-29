@@ -7,6 +7,16 @@ from agent_server.investigations.evidence import ContextPack
 from agent_server.investigations.registry import CollectorArgs, ToolRegistry
 
 
+def _collection_error(exc: Exception) -> str:
+    status = getattr(exc, "status", None)
+    if not isinstance(status, int) or not 100 <= status <= 599:
+        return type(exc).__name__
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, str):
+        reason = " ".join(reason.split())[:100]
+    return f"{type(exc).__name__} (HTTP {status}{': ' + reason if reason else ''})"
+
+
 async def build_context_pack(
     alert: NormalizedAlert,
     investigation_id: str,
@@ -33,7 +43,7 @@ async def build_context_pack(
         try:
             evidence.extend(await registry.run(name, args))
         except Exception as exc:
-            errors.append({"tool": name, "error": type(exc).__name__})
+            errors.append({"tool": name, "error": _collection_error(exc)})
     return ContextPack(
         investigation_id=investigation_id,
         alertname=alert.alertname,

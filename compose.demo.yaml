@@ -1,0 +1,4 @@
+services:
+  worker:
+    volumes:
+      - ./kubeconfig-demo.yaml:/root/.kube/config:ro

@@ -34,6 +34,60 @@ def _ready_pods(pods: list[dict[str, Any]]) -> int:
     )
 
 
+def _pod_priority(pod: dict[str, Any]) -> tuple[bool, int]:
+    status = pod.get("status", {})
+    ready = any(
+        condition.get("type") == "Ready" and condition.get("status") == "True"
+        for condition in (status.get("conditions") or [])
+    )
+    restarts = sum(
+        item.get("restart_count") or 0
+        for item in (status.get("container_statuses") or [])
+    )
+    return not ready, restarts
+
+
+async def _pod_for_alert(
+    kube: ReadOnlyKube, args: CollectorArgs
+) -> tuple[str | None, dict[str, Any] | None]:
+    if not args.namespace:
+        return None, None
+
+    missing_pod_error = None
+    if args.pod:
+        try:
+            return args.pod, await kube.read_pod(args.namespace, args.pod)
+        except Exception as exc:
+            if getattr(exc, "status", None) != 404 or not args.workload:
+                raise
+            missing_pod_error = exc
+
+    if not args.workload:
+        if missing_pod_error:
+            raise missing_pod_error
+        return None, None
+
+    pods = await kube.list_pods(args.namespace, f"app={args.workload}")
+    if pods:
+        pod = max(pods, key=_pod_priority)
+        name = pod.get("metadata", {}).get("name")
+        if name:
+            return name, pod
+    if missing_pod_error:
+        raise missing_pod_error
+    return None, None
+
+
+def _failure_summary(exc: Exception) -> str:
+    status = getattr(exc, "status", None)
+    if isinstance(status, int) and 100 <= status <= 599:
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, str):
+            reason = " ".join(reason.split())[:100]
+        return f"HTTP {status}{': ' + reason if reason else ''}"
+    return type(exc).__name__
+
+
 class PodStatusTool:
     name = "kubernetes.pod_status"
     description = "Read pod phase, conditions, container states, restarts, and resources."
@@ -45,22 +99,18 @@ class PodStatusTool:
     async def run(self, args: CollectorArgs) -> list[Evidence]:
         if not args.namespace:
             return []
-        pod_name = args.pod
-        if not pod_name and args.workload:
-            pods = await self.kube.list_pods(args.namespace, f"app={args.workload}")
-            pod_name = pods[0].get("metadata", {}).get("name") if pods else None
-        if not pod_name:
+        pod_name, pod = await _pod_for_alert(self.kube, args)
+        if not pod_name or pod is None:
             return []
-        pod = await self.kube.read_pod(args.namespace, pod_name)
         status = pod.get("status", {})
         phase = status.get("phase", "Unknown")
-        containers = status.get("container_statuses", [])
+        containers = status.get("container_statuses") or []
         reasons = [
-            item.get("state", {}).get("waiting", {}).get("reason")
-            or item.get("last_state", {}).get("terminated", {}).get("reason")
+            ((item.get("state") or {}).get("waiting") or {}).get("reason")
+            or ((item.get("last_state") or {}).get("terminated") or {}).get("reason")
             for item in containers
         ]
-        summary = f"pod {pod_name} phase={phase}; reasons={','.join(item for item in reasons if item) or 'none'}; restarts={sum(item.get('restart_count', 0) for item in containers)}"
+        summary = f"pod {pod_name} phase={phase}; reasons={','.join(item for item in reasons if item) or 'none'}; restarts={sum(item.get('restart_count') or 0 for item in containers)}"
         return [_evidence(args, self.name, f"pod/{args.namespace}/{pod_name}", summary, pod)]
 
 
@@ -76,13 +126,21 @@ class PodEventsTool:
         if not args.namespace:
             return []
         selector = f"involvedObject.name={args.pod}" if args.pod else None
+        query_target = args.pod or "namespace"
         events = await self.kube.list_events(args.namespace, selector)
-        events.sort(key=lambda item: item.get("last_timestamp") or item.get("event_time") or "")
+        if not events and selector:
+            events = await self.kube.list_events(args.namespace)
+            query_target = "namespace"
+        events.sort(
+            key=lambda item: str(
+                item.get("last_timestamp") or item.get("event_time") or ""
+            )
+        )
         recent = events[-20:]
         summary = "; ".join(
             f"{event.get('reason', 'Unknown')}: {event.get('message', '')}" for event in recent
         ) or "no matching Kubernetes events"
-        return [_evidence(args, self.name, f"events/{args.namespace}/{args.pod or 'namespace'}", summary, recent)]
+        return [_evidence(args, self.name, f"events/{args.namespace}/{query_target}", summary, recent)]
 
 
 class PodLogsTool:
@@ -96,13 +154,36 @@ class PodLogsTool:
     async def run(self, args: CollectorArgs) -> list[Evidence]:
         if not args.namespace or not args.pod:
             return []
-        current = await self.kube.read_pod_log(args.namespace, args.pod, container=args.container, tail_lines=200)
-        previous = await self.kube.read_pod_log(
-            args.namespace, args.pod, container=args.container, previous=True, tail_lines=200
+        pod_name, _pod = await _pod_for_alert(self.kube, args)
+        if not pod_name:
+            return []
+
+        logs: dict[str, str | None] = {"current": None, "previous": None}
+        failures = []
+        for log_type, previous in (("current", False), ("previous", True)):
+            try:
+                logs[log_type] = await self.kube.read_pod_log(
+                    args.namespace,
+                    pod_name,
+                    container=args.container,
+                    previous=previous,
+                    tail_lines=200,
+                )
+            except Exception as exc:
+                failures.append((log_type, exc))
+        if all(value is None for value in logs.values()):
+            raise failures[0][1]
+
+        summary = (
+            f"logs for {pod_name}: "
+            f"current_lines={len((logs['current'] or '').splitlines())}, "
+            f"previous_lines={len((logs['previous'] or '').splitlines())}"
         )
-        combined = {"current": current, "previous": previous}
-        summary = f"logs for {args.pod}: current_lines={len(current.splitlines())}, previous_lines={len(previous.splitlines())}"
-        return [_evidence(args, self.name, f"logs/{args.namespace}/{args.pod}", summary, combined)]
+        if failures:
+            summary += "; unavailable: " + ", ".join(
+                f"{log_type} ({_failure_summary(exc)})" for log_type, exc in failures
+            )
+        return [_evidence(args, self.name, f"logs/{args.namespace}/{pod_name}", summary, logs)]
 
 
 class WorkloadRolloutTool:
@@ -168,7 +249,15 @@ class NamespaceOverviewTool:
         if not args.namespace:
             return []
         pods = await self.kube.list_pods(args.namespace)
-        non_ready = [pod for pod in pods if pod.get("status", {}).get("phase") != "Running"]
+        non_ready = [
+            pod
+            for pod in pods
+            if pod.get("status", {}).get("phase") != "Running"
+            or not any(
+                condition.get("type") == "Ready" and condition.get("status") == "True"
+                for condition in (pod.get("status", {}).get("conditions") or [])
+            )
+        ]
         summary = f"namespace {args.namespace}: pods={len(pods)}, non_ready={len(non_ready)}, ready={_ready_pods(pods)}"
         return [_evidence(args, self.name, f"namespace/{args.namespace}", summary, non_ready)]
 

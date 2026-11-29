@@ -27,6 +27,19 @@ from agent_server.tools.collectors.kubernetes_tools import default_kubernetes_to
 logger = logging.getLogger(__name__)
 
 
+def _llm_failure_reason(exc: Exception) -> str:
+    known_failures = {
+        "LLM token budget exceeded": "token budget exceeded (LLM_MAX_TOKENS)",
+        "LLM cost budget exceeded": "cost budget exceeded (LLM_MAX_COST_USD)",
+    }
+    detail = known_failures.get(str(exc))
+    if detail is not None:
+        return f"LLM analysis failed: {detail}"
+    if isinstance(exc, TimeoutError):
+        return "LLM analysis failed: timed out (LLM_TIMEOUT_SECONDS)"
+    return f"LLM analysis failed: {type(exc).__name__}"
+
+
 async def _default_kube_factory():
     from agent_server.tools.collectors.kubernetes import ReadOnlyKube
 
@@ -102,7 +115,7 @@ class InvestigationRunner:
                 if analyzed.verifier.claims_kept == 0:
                     degraded_reason = "verifier dropped every model claim"
             except Exception as exc:
-                degraded_reason = f"LLM analysis failed: {type(exc).__name__}"
+                degraded_reason = _llm_failure_reason(exc)
         else:
             degraded_reason = "LLM analysis is not configured"
 

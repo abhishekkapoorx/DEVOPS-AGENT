@@ -163,7 +163,7 @@ async def _create_investigation(
             updated_at=investigation.updated_at,
         )
         .on_conflict_do_nothing(
-            index_elements=["fingerprint"],
+            index_elements=["owner_user_id", "fingerprint"],
             index_where=text(
                 "status IN ('pending', 'running', 'completed', 'completed_degraded')"
             ),

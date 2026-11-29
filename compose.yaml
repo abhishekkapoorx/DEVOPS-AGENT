@@ -28,6 +28,8 @@ services:
       context: .
       dockerfile: agent_server/api/Dockerfile
     env_file: .env
+    environment:
+      WEBHOOK_TOKEN: "${WEBHOOK_TOKEN:-}"
     ports:
       - "8000:8000"
     depends_on:

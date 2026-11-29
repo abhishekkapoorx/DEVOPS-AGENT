@@ -3,6 +3,49 @@
 <main class="ui-page-card ui-page-card-wide" aria-labelledby="investigations-title">
   <p class="ui-eyebrow">DevOps Agent / Reports</p>
   <h1 id="investigations-title" class="ui-title">Investigations</h1>
-  <ul class="ui-status-list">{% for item in investigations %}<li class="mb-3"><a class="text-brand-hover" href="/investigations/{{ item.id }}">{{ item.alertname }} — {{ item.workload or "unknown" }}</a><br><small class="text-quiet">{{ item.status }} · {{ item.severity }} · {{ item.occurrence_count }} occurrence(s)</small></li>{% else %}<li class="mb-3">No investigations yet.</li>{% endfor %}</ul>
+
+  <form method="get" action="/investigations" class="mb-6 flex flex-wrap items-end gap-3">
+    <label class="grid gap-1 text-sm" for="start-date">From
+      <input class="ui-input" id="start-date" name="start_date" type="date" value="{{ start_date }}">
+    </label>
+    <label class="grid gap-1 text-sm" for="end-date">To
+      <input class="ui-input" id="end-date" name="end_date" type="date" value="{{ end_date }}">
+    </label>
+    <label class="grid gap-1 text-sm" for="group-by">Group by
+      <select class="ui-input" id="group-by" name="group_by">
+        <option value="day" {% if group_by == "day" %}selected{% endif %}>Day</option>
+        <option value="week" {% if group_by == "week" %}selected{% endif %}>Week</option>
+        <option value="month" {% if group_by == "month" %}selected{% endif %}>Month</option>
+        <option value="none" {% if group_by == "none" %}selected{% endif %}>No grouping</option>
+      </select>
+    </label>
+    <button class="ui-button" type="submit">Apply filters</button>
+    <a class="ui-button ui-button-secondary" href="/investigations">Clear</a>
+  </form>
+
+  {% for group in groups %}
+  <section class="mb-6" aria-labelledby="investigation-group-{{ loop.index }}">
+    <h2 id="investigation-group-{{ loop.index }}" class="mb-3 text-base font-semibold">{{ group.label }}</h2>
+    <ul class="ui-status-list">
+      {% for item in group.investigations %}
+      <li class="mb-3 flex flex-wrap items-center justify-between gap-3 border-b border-border-default pb-3">
+        <div>
+          <a class="text-brand-hover" href="/investigations/{{ item.id }}">{{ item.alertname }} — {{ item.workload or "unknown" }}</a><br>
+          <small class="text-quiet">{{ item.first_seen_at }} · {{ item.status }} · {{ item.severity }} · {{ item.occurrence_count }} occurrence(s)</small>
+        </div>
+        {% if item.status == "running" %}
+        <span class="text-quiet text-sm">Running investigations cannot be deleted</span>
+        {% else %}
+        <form method="post" action="/investigations/{{ item.id }}/delete" onsubmit="return confirm('Delete this investigation and its stored alerts and evidence?')">
+          <button class="ui-button ui-button-secondary min-h-[30px] w-auto px-2 py-1 text-xs" type="submit">Delete</button>
+        </form>
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% else %}
+  <p class="mb-3">No investigations match this time range.</p>
+  {% endfor %}
 </main>
 {% endblock %}

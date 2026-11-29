@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from agent_server.investigations.evidence import Evidence
-from agent_server.investigations.redaction import canonical_redacted_json, redact
+from agent_server.investigations.redaction import canonical_redacted_json
 from agent_server.persistence.postgres import AuditLogRow, InvestigationEvidenceRow
 
 
@@ -60,49 +60,61 @@ class ToolRegistry:
         self.call_count += 1
         started = datetime.now(timezone.utc)
         try:
-            evidence = await asyncio.wait_for(tool.run(parsed), timeout=self.timeout_seconds)
-            output = []
-            for item in evidence:
-                redacted = redact(item.raw)
-                serialized = canonical_redacted_json(redacted).encode()
-                truncated = item.truncated
-                if len(serialized) > self.max_output_bytes:
-                    serialized = serialized[: self.max_output_bytes]
-                    redacted = {"preview": serialized.decode(errors="replace"), "truncated": True}
-                    truncated = True
-                item.raw = redacted
-                item.truncated = truncated
-                item.content_hash = hashlib.sha256(serialized).hexdigest()
-                await self._session.execute(
-                    pg_insert(InvestigationEvidenceRow)
-                    .values(
-                        id=item.id,
-                        investigation_id=item.investigation_id,
-                        source=item.source,
-                        query=item.query,
-                        query_hash=hashlib.sha256(item.query.encode()).hexdigest(),
-                        fetched_at=item.fetched_at,
-                        summary=item.summary,
-                        raw_ref=item.raw_ref,
-                        raw=item.raw,
-                        truncated=item.truncated,
-                        content_hash=item.content_hash,
+            async with self._session.begin_nested():
+                evidence = await asyncio.wait_for(
+                    tool.run(parsed), timeout=self.timeout_seconds
+                )
+                output = []
+                for item in evidence:
+                    serialized = canonical_redacted_json(item.raw).encode()
+                    redacted = json.loads(serialized)
+                    truncated = item.truncated
+                    if len(serialized) > self.max_output_bytes:
+                        serialized = serialized[: self.max_output_bytes]
+                        redacted = {
+                            "preview": serialized.decode(errors="replace"),
+                            "truncated": True,
+                        }
+                        truncated = True
+                    item.raw = redacted
+                    item.truncated = truncated
+                    item.content_hash = hashlib.sha256(serialized).hexdigest()
+                    await self._session.execute(
+                        pg_insert(InvestigationEvidenceRow)
+                        .values(
+                            id=item.id,
+                            investigation_id=item.investigation_id,
+                            source=item.source,
+                            query=item.query,
+                            query_hash=hashlib.sha256(item.query.encode()).hexdigest(),
+                            fetched_at=item.fetched_at,
+                            summary=item.summary,
+                            raw_ref=item.raw_ref,
+                            raw=item.raw,
+                            truncated=item.truncated,
+                            content_hash=item.content_hash,
+                        )
+                        .on_conflict_do_nothing(
+                            index_elements=["investigation_id", "source", "query_hash"]
+                        )
                     )
-                    .on_conflict_do_nothing(
-                        index_elements=["investigation_id", "source", "query_hash"]
+                    output.append(item)
+                self._session.add(
+                    AuditLogRow(
+                        ts=datetime.now(timezone.utc),
+                        actor="investigation-worker",
+                        action="collector_completed",
+                        object_type="investigation",
+                        object_id=parsed.investigation_id,
+                        details={
+                            "tool": name,
+                            "duration_ms": (
+                                datetime.now(timezone.utc) - started
+                            ).total_seconds()
+                            * 1000,
+                        },
                     )
                 )
-                output.append(item)
-            self._session.add(
-                AuditLogRow(
-                    ts=datetime.now(timezone.utc),
-                    actor="investigation-worker",
-                    action="collector_completed",
-                    object_type="investigation",
-                    object_id=parsed.investigation_id,
-                    details={"tool": name, "duration_ms": (datetime.now(timezone.utc) - started).total_seconds() * 1000},
-                )
-            )
             return output
         except Exception as exc:
             self._session.add(

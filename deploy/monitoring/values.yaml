@@ -1,6 +1,29 @@
 # Pinned kube-prometheus-stack values for a small kind laptop cluster.
+# The Prometheus Operator admission webhook needs an extra certgen image and a
+# pre-install Job; on a slow/throttled local registry that Job can hang forever.
+# It is not needed for this demo, so disable the webhook and its patch Job.
+# monitoring_up.sh creates a small internal TLS Secret for the operator's own
+# HTTPS endpoint, because the chart still mounts it with the webhook disabled.
+prometheusOperator:
+  admissionWebhooks:
+    enabled: false
+    patch:
+      enabled: false
+
 grafana:
-  enabled: false
+  enabled: true
+  adminPassword: "adminPass124"   # demo only; override for anything shared
+  service:
+    type: ClusterIP
+    port: 80
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      searchNamespace: ALL
+  resources:
+    requests: {cpu: 50m, memory: 96Mi}
+    limits: {cpu: 200m, memory: 256Mi}
 
 prometheus:
   enabled: true

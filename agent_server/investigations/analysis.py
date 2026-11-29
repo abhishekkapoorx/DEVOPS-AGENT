@@ -6,10 +6,12 @@ import json
 from dataclasses import dataclass
 
 from agent_server.investigations.confidence import Confidence, rank_hypotheses
-from agent_server.investigations.evidence import ContextPack
+from agent_server.investigations.evidence import ContextPack, Evidence
 from agent_server.investigations.hypotheses import HypothesisResponse, VerifierReport, verify_hypotheses
 from agent_server.investigations.llm import LLMClient, LLMBudget, LLMResult, prompt_hash
-from agent_server.investigations.redaction import redact
+from agent_server.investigations.redaction import canonical_redacted_json, redact
+
+_MAX_MODEL_LOG_CHARS = 4_096
 
 
 @dataclass(frozen=True)
@@ -23,7 +25,12 @@ class AnalysisOutcome:
 
 def _messages(pack: ContextPack) -> list[dict[str, str]]:
     evidence = [
-        {"id": item.id, "source": item.source, "summary": item.summary, "raw": item.raw}
+        {
+            "id": item.id,
+            "source": item.source,
+            "summary": item.summary,
+            "raw": _model_raw(item),
+        }
         for item in pack.evidence
     ]
     return [
@@ -32,7 +39,10 @@ def _messages(pack: ContextPack) -> list[dict[str, str]]:
             "content": (
                 "You are a read-only incident investigator. Produce only grounded hypotheses. "
                 "Every claim must cite one or more evidence IDs. Suggested checks must be read-only. "
-                "Do not invent evidence or claim remediation was performed."
+                "Do not invent evidence or claim remediation was performed. "
+                "Return at most three hypotheses with concise claims and checks. "
+                "Make claims extractive: copy short phrases from cited evidence and avoid "
+                "causal explanations or qualifiers not stated in that evidence."
             ),
         },
         {
@@ -50,6 +60,15 @@ def _messages(pack: ContextPack) -> list[dict[str, str]]:
     ]
 
 
+def _model_raw(item: Evidence) -> object:
+    if item.source != "kubernetes.logs" or item.raw is None:
+        return None
+    raw_json = canonical_redacted_json(item.raw)
+    if len(raw_json) <= _MAX_MODEL_LOG_CHARS:
+        return json.loads(raw_json)
+    return {"truncated": True, "preview": raw_json[:_MAX_MODEL_LOG_CHARS]}
+
+
 async def analyze_context(
     pack: ContextPack,
     client: LLMClient,
@@ -57,6 +76,7 @@ async def analyze_context(
     budget: LLMBudget | None = None,
 ) -> AnalysisOutcome:
     messages = _messages(pack)
+    analysis_messages = messages
     result = await client.complete(messages, schema=HypothesisResponse, budget=budget)
     response = result.parsed
     if not isinstance(response, HypothesisResponse):
@@ -74,9 +94,35 @@ async def analyze_context(
             if not isinstance(response, HypothesisResponse):
                 response = HypothesisResponse.model_validate(response)
     verified, verifier = verify_hypotheses(response, pack.evidence)
+    if verifier.claims_total and verifier.claims_kept == 0 and pack.evidence:
+        evidence_ids = ", ".join(item.id for item in pack.evidence)
+        retry_messages = messages + [
+            {
+                "role": "user",
+                "content": (
+                    "Your previous claims failed evidence verification. Try once more. "
+                    "Use only facts directly stated in the evidence and cite the exact "
+                    f"evidence IDs from this list: {evidence_ids}. Omit unsupported claims."
+                ),
+            }
+        ]
+        retry_result = await client.complete(
+            retry_messages, schema=HypothesisResponse, budget=budget
+        )
+        retry_response = retry_result.parsed
+        if not isinstance(retry_response, HypothesisResponse):
+            retry_response = HypothesisResponse.model_validate(retry_response)
+        retry_verified, retry_verifier = verify_hypotheses(
+            retry_response, pack.evidence
+        )
+        result = retry_result
+        analysis_messages = retry_messages
+        verified, verifier = retry_verified, retry_verifier
     drop_ratio = verifier.claims_dropped / verifier.claims_total if verifier.claims_total else 0
     ranked = rank_hypotheses(verified.hypotheses, pack.evidence, pack.collection_errors, drop_ratio)
-    return AnalysisOutcome(verified, verifier, ranked, result, prompt_hash(messages))
+    return AnalysisOutcome(
+        verified, verifier, ranked, result, prompt_hash(analysis_messages)
+    )
 
 
 __all__ = ["AnalysisOutcome", "analyze_context"]

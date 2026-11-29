@@ -31,9 +31,9 @@ async def _main() -> None:
             pass
     try:
         budget = LLMBudget(
-            max_tokens=int(os.getenv("LLM_MAX_TOKENS", "2000")),
+            max_tokens=int(os.getenv("LLM_MAX_TOKENS", "8000")),
             max_cost_usd=float(os.getenv("LLM_MAX_COST_USD", "0.25")),
-            timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "30")),
+            timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "90")),
         )
         secret_repository = None
         if os.getenv("ENCRYPTION_KEY"):

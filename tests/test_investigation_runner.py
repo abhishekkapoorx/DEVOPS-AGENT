@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_server.investigations.evidence import ContextPack
-from agent_server.investigations.runner import InvestigationRunner
+from agent_server.investigations.runner import InvestigationRunner, _llm_failure_reason
 from agent_server.investigations.slack import SlackPoster
 
 
@@ -41,6 +41,18 @@ async def test_runner_without_integration_does_not_use_injected_poster_url():
     runner = InvestigationRunner(lambda: None, slack=SlackPoster("https://hooks.slack.test"))
 
     assert await runner._slack_webhook_url("user-1") == "https://hooks.slack.test"
+
+
+def test_llm_failure_reason_exposes_known_budget_guard_without_raw_exception_text():
+    assert _llm_failure_reason(RuntimeError("LLM token budget exceeded")) == (
+        "LLM analysis failed: token budget exceeded (LLM_MAX_TOKENS)"
+    )
+    assert _llm_failure_reason(TimeoutError()) == (
+        "LLM analysis failed: timed out (LLM_TIMEOUT_SECONDS)"
+    )
+    assert _llm_failure_reason(RuntimeError("provider leaked detail")) == (
+        "LLM analysis failed: RuntimeError"
+    )
 
 
 class FakeSession:

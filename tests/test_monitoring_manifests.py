@@ -24,6 +24,9 @@ def test_monitoring_manifests_cover_alertable_scenarios_and_read_only_rbac():
     assert "secrets" not in rbac
     assert "delete" not in rbac
     assert "patch" not in rbac
+    for path in Path("incident-investigation-lab/scenarios").glob("*/alert_fixture*.json"):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        assert all(alert["labels"].get("namespace") == "default" for alert in payload["alerts"])
 
 
 def test_monitoring_configuration_uses_file_based_webhook_secret():
