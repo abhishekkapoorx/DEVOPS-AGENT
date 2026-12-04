@@ -1,0 +1,15 @@
+apiUrl: "https://YOUR_AGENT_HOST"
+clusterId: "REPLACE_WITH_CLUSTER_ID"
+namespaces: []
+token: "REPLACE_WITH_COLLECTOR_TOKEN"
+image:
+  repository: ghcr.io/abhishekkapoorx/devops-agent-collector
+  tag: ""
+  pullPolicy: IfNotPresent
+resources:
+  requests:
+    cpu: 25m
+    memory: 64Mi
+  limits:
+    cpu: 250m
+    memory: 256Mi

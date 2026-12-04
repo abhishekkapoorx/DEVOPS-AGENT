@@ -2,29 +2,38 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
-from typing import Any, Awaitable, Callable
+import asyncio
+import time
+from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import select
 
 from agent_server.alertmanager import NormalizedAlert
 from agent_server.integrations import SlackDestinationResolver
-from agent_server.investigations.context import build_context_pack
 from agent_server.investigations.analysis import analyze_context
+from agent_server.investigations.evidence import ContextPack, Evidence
 from agent_server.investigations.llm import LLMClient, LLMBudget
-from agent_server.investigations.registry import ToolRegistry
 from agent_server.investigations.slack import (
     SlackDeliveryError,
     SlackPoster,
     build_analyzed_briefing,
     build_deterministic_briefing,
 )
-from agent_server.persistence.postgres import AlertRow, AuditLogRow, InvestigationRow, InvestigationRunRow
-from agent_server.tools.collectors.kubernetes_tools import default_kubernetes_tools
+from agent_server.persistence.postgres import (
+    AlertRow,
+    AuditLogRow,
+    CollectorJobRow,
+    InvestigationRow,
+    InvestigationRunRow,
+    KubernetesClusterRow,
+)
 
 
 logger = logging.getLogger(__name__)
+COLLECTOR_WAIT_SECONDS = 45
 
 
 def _llm_failure_reason(exc: Exception) -> str:
@@ -40,27 +49,19 @@ def _llm_failure_reason(exc: Exception) -> str:
     return f"LLM analysis failed: {type(exc).__name__}"
 
 
-async def _default_kube_factory():
-    from agent_server.tools.collectors.kubernetes import ReadOnlyKube
-
-    return await ReadOnlyKube.from_environment()
-
-
 class InvestigationRunner:
-    """Build deterministic evidence and post the permanent fallback briefing."""
+    """Request cluster evidence remotely, analyze it, and post the fallback briefing."""
 
     def __init__(
         self,
         sessions: Any,
         *,
-        kube_factory: Callable[[], Awaitable[Any]] = _default_kube_factory,
         slack: SlackPoster | None = None,
         slack_destination: SlackDestinationResolver | None = None,
         llm_client: LLMClient | None = None,
         llm_budget: LLMBudget | None = None,
     ) -> None:
         self.sessions = sessions
-        self.kube_factory = kube_factory
         self.slack = slack
         self.slack_destination = slack_destination
         self.llm_client = llm_client
@@ -71,7 +72,64 @@ class InvestigationRunner:
             return await self.slack_destination.webhook_url_for(owner_user_id)
         return self.slack.webhook_url if self.slack else None
 
+    async def _wait_for_collector_result(
+        self, alert: NormalizedAlert, investigation: InvestigationRow, job_id: str
+    ) -> ContextPack:
+        deadline = time.monotonic() + COLLECTOR_WAIT_SECONDS
+        result: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            async with self.sessions() as session:
+                job = await session.scalar(
+                    select(CollectorJobRow).where(
+                        CollectorJobRow.id == job_id,
+                        CollectorJobRow.owner_user_id == investigation.owner_user_id,
+                        CollectorJobRow.cluster_id == investigation.cluster_id,
+                    )
+                )
+                if job is not None and job.status == "completed":
+                    result = job.result or {}
+                    break
+                if job is not None and job.status in {"failed", "expired"}:
+                    result = {
+                        "errors": [{
+                            "tool": "kubernetes.collector",
+                            "error": job.error or job.status,
+                        }]
+                    }
+                    break
+            await asyncio.sleep(0.5)
+
+        if result is None:
+            result = {"errors": [{"tool": "kubernetes.collector", "error": "collector timed out or is offline"}]}
+            async with self.sessions() as session:
+                job = await session.scalar(
+                    select(CollectorJobRow).where(
+                        CollectorJobRow.id == job_id,
+                        CollectorJobRow.owner_user_id == investigation.owner_user_id,
+                        CollectorJobRow.cluster_id == investigation.cluster_id,
+                    )
+                )
+                if job is not None and job.status in {"pending", "claimed"}:
+                    job.status = "expired"
+                    job.error = "collector_timeout"
+                    job.completed_at = datetime.now(timezone.utc)
+                    await session.commit()
+
+        return ContextPack(
+            investigation_id=investigation.id,
+            alertname=alert.alertname,
+            namespace=alert.namespace,
+            workload=alert.workload,
+            severity=alert.severity,
+            summary=alert.summary,
+            evidence=[Evidence.model_validate(item) for item in result.get("evidence", [])],
+            collection_errors=list(result.get("errors", [])),
+            tool_call_count=6,
+        )
+
     async def __call__(self, investigation: InvestigationRow) -> None:
+        collector_job_id: str | None = None
+        collection_setup_error = "no registered cluster or namespace is associated with this alert"
         async with self.sessions() as session:
             alert_row = await session.scalar(
                 select(AlertRow)
@@ -83,12 +141,16 @@ class InvestigationRunner:
             alert = NormalizedAlert(
                 source=alert_row.source,
                 source_fingerprint=alert_row.source_fingerprint,
+                owner_user_id=getattr(alert_row, "owner_user_id", investigation.owner_user_id),
+                cluster_id=getattr(alert_row, "cluster_id", getattr(investigation, "cluster_id", None)),
                 alertname=alert_row.alertname,
                 severity=alert_row.severity,
                 status=alert_row.status,
                 namespace=alert_row.namespace,
                 workload=alert_row.workload,
                 pod=alert_row.pod,
+                container=getattr(alert_row, "container", None),
+                service=getattr(alert_row, "service", None),
                 summary=alert_row.summary,
                 description=alert_row.description,
                 labels=alert_row.labels,
@@ -98,14 +160,71 @@ class InvestigationRunner:
                 received_at=alert_row.received_at,
                 raw=alert_row.raw,
             )
-            try:
-                kube = await self.kube_factory()
-                tools = default_kubernetes_tools(kube)
-            except Exception:
-                tools = []
-            registry = ToolRegistry(tools, session)
-            pack = await build_context_pack(alert, investigation.id, registry)
+            cluster_id = getattr(investigation, "cluster_id", None)
+            if cluster_id and alert.namespace:
+                cluster = await session.scalar(
+                    select(KubernetesClusterRow).where(
+                        KubernetesClusterRow.id == cluster_id,
+                        KubernetesClusterRow.owner_user_id == investigation.owner_user_id,
+                        KubernetesClusterRow.revoked_at.is_(None),
+                    )
+                )
+                if cluster is None:
+                    collection_setup_error = "registered cluster is missing or revoked"
+                elif alert.namespace not in cluster.namespaces:
+                    collection_setup_error = "alert namespace is outside the registered allowlist"
+                else:
+                    collection_setup_error = ""
+            if cluster_id and alert.namespace and not collection_setup_error:
+                now = datetime.now(timezone.utc)
+                collector_job_id = uuid4().hex
+                session.add(
+                    CollectorJobRow(
+                        id=collector_job_id,
+                        owner_user_id=investigation.owner_user_id,
+                        cluster_id=cluster_id,
+                        investigation_id=investigation.id,
+                        namespace=alert.namespace,
+                        workload=alert.workload,
+                        pod=alert.pod,
+                        container=alert.container,
+                        service=alert.service,
+                        status="pending",
+                        expires_at=now + timedelta(seconds=COLLECTOR_WAIT_SECONDS),
+                        created_at=now,
+                    )
+                )
+                session.add(
+                    AuditLogRow(
+                        ts=now,
+                        actor="investigation-worker",
+                        action="collector_job_created",
+                        object_type="collector_job",
+                        object_id=collector_job_id,
+                        details={
+                            "investigation_id": investigation.id,
+                            "cluster_id": cluster_id,
+                            "namespace": alert.namespace,
+                        },
+                    )
+                )
             await session.commit()
+
+        if collector_job_id:
+            pack = await self._wait_for_collector_result(alert, investigation, collector_job_id)
+        else:
+            pack = ContextPack(
+                investigation_id=investigation.id,
+                alertname=alert.alertname,
+                namespace=alert.namespace,
+                workload=alert.workload,
+                severity=alert.severity,
+                summary=alert.summary,
+                collection_errors=[{
+                    "tool": "kubernetes.collector",
+                    "error": collection_setup_error,
+                }],
+            )
 
         analyzed = None
         degraded_reason = None

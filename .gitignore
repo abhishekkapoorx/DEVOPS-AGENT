@@ -143,6 +143,7 @@ celerybeat.pid
 # Environments
 .env
 .env
+.env.monitoring
 .envrc
 .venv
 env/
@@ -219,6 +220,8 @@ todos.md
 
 # Security Keys
 *.pem
+kubeconfig-demo.yaml
+NUL
 
 # vscode
 .vscode/

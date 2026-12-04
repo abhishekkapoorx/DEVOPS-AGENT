@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-if [[ -z "${WEBHOOK_TOKEN:-}" && -f "${repo_root}/.env" ]]; then
+if [[ -z "${ALERTMANAGER_CLUSTER_TOKEN:-}" && -f "${repo_root}/.env.monitoring" ]]; then
   while IFS='=' read -r key value; do
     key="${key#"${key%%[![:space:]]*}"}"
     key="${key%"${key##*[![:space:]]}"}"
@@ -14,13 +14,13 @@ if [[ -z "${WEBHOOK_TOKEN:-}" && -f "${repo_root}/.env" ]]; then
     elif [[ "$value" == \'*\' && "$value" == *\' ]]; then
       value="${value:1:${#value}-2}"
     fi
-    if [[ "$key" == "WEBHOOK_TOKEN" ]]; then
-      WEBHOOK_TOKEN="$value"
+    if [[ "$key" == "ALERTMANAGER_CLUSTER_TOKEN" ]]; then
+      ALERTMANAGER_CLUSTER_TOKEN="$value"
       break
     fi
-  done <"${repo_root}/.env"
+  done <"${repo_root}/.env.monitoring"
 fi
 
-: "${WEBHOOK_TOKEN:?Set WEBHOOK_TOKEN in .env or the environment before creating the monitoring Secret}"
+: "${ALERTMANAGER_CLUSTER_TOKEN:?Set ALERTMANAGER_CLUSTER_TOKEN in .env.monitoring or the environment before creating the monitoring Secret}"
 kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n monitoring create secret generic incident-webhook-token --from-literal="token=${WEBHOOK_TOKEN}" --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n monitoring create secret generic incident-webhook-token --from-literal="token=${ALERTMANAGER_CLUSTER_TOKEN}" --dry-run=client -o yaml | kubectl apply -f -

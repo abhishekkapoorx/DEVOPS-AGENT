@@ -81,6 +81,12 @@ DOCS = (
         "file": "alertmanager.md",
     },
     {
+        "slug": "investigations/kubernetes-collector",
+        "group": "Investigation",
+        "title": "Connect a Kubernetes cluster",
+        "file": "kubernetes-collector.md",
+    },
+    {
         "slug": "investigations/slack",
         "group": "Investigation",
         "title": "Connect Slack",

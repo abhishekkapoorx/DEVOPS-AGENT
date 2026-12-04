@@ -4,7 +4,8 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "${repo_root}"
 
-if [[ -z "${WEBHOOK_TOKEN:-}" && -f "${repo_root}/.env" ]]; then
+monitoring_env_file="${repo_root}/.env.monitoring"
+if [[ -z "${ALERTMANAGER_CLUSTER_TOKEN:-}" && -f "${monitoring_env_file}" ]]; then
   while IFS='=' read -r key value; do
     key="${key#"${key%%[![:space:]]*}"}"
     key="${key%"${key##*[![:space:]]}"}"
@@ -16,14 +17,15 @@ if [[ -z "${WEBHOOK_TOKEN:-}" && -f "${repo_root}/.env" ]]; then
     elif [[ "$value" == \'*\' && "$value" == *\' ]]; then
       value="${value:1:${#value}-2}"
     fi
-    if [[ "$key" == "WEBHOOK_TOKEN" ]]; then
-      WEBHOOK_TOKEN="$value"
+    if [[ "$key" == "ALERTMANAGER_CLUSTER_TOKEN" ]]; then
+      ALERTMANAGER_CLUSTER_TOKEN="$value"
       break
     fi
-  done <"${repo_root}/.env"
+  done <"${monitoring_env_file}"
 fi
 
-: "${WEBHOOK_TOKEN:?Set WEBHOOK_TOKEN in .env or the environment before starting monitoring}"
+: "${ALERTMANAGER_CLUSTER_TOKEN:?Set ALERTMANAGER_CLUSTER_TOKEN in .env.monitoring or the environment before starting monitoring}"
+export ALERTMANAGER_CLUSTER_TOKEN
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
 helm repo update
 ./scripts/monitoring_create_secret.sh

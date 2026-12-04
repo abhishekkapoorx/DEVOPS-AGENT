@@ -50,6 +50,7 @@ def test_alert_fingerprint_excludes_pod_severity_and_delivery_time():
         json.dumps(
             {
                 "source": "alertmanager",
+                "cluster_id": "",
                 "alertname": "KubePodCrashLooping",
                 "namespace": "boutique",
                 "workload": "checkoutservice",
@@ -59,6 +60,15 @@ def test_alert_fingerprint_excludes_pod_severity_and_delivery_time():
             separators=(",", ":"),
         ).encode()
     ).hexdigest()
+
+
+def test_alert_fingerprint_separates_same_workload_in_different_clusters():
+    alert = _normalized()
+
+    cluster_a = alert.model_copy(update={"cluster_id": "cluster-a"})
+    cluster_b = alert.model_copy(update={"cluster_id": "cluster-b"})
+
+    assert alert_fingerprint(cluster_a) != alert_fingerprint(cluster_b)
 
 
 def test_delivery_key_changes_for_resolution_but_not_repeated_exact_delivery():

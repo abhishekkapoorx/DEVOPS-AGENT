@@ -11,7 +11,26 @@ The user package contains `agent_cli` and the small shared security module only.
 
 - Python 3.12 or newer
 - Docker with the Docker Compose plugin
-- An API key for the model provider selected in `.env`
+- An API key for full LLM analysis (the backend also supports degraded mode without one)
+
+## Quick start
+
+On Windows, use the PowerShell launcher from the repository root:
+
+```powershell
+.\scripts\dev.ps1 setup
+.\scripts\dev.ps1 start
+.\.venv\Scripts\devops-agent.exe --api-url http://127.0.0.1:8000
+```
+
+For the full Online Boutique incident demo, run
+`.\scripts\dev.ps1 demo-start` instead of `start`. It starts the backend,
+local kind workload, monitoring, and host collector; first-time cluster
+registration remains an interactive setup step. The cluster webhook credential
+is saved only to the ignored `.env.monitoring` file; it is never used as an API
+global token. See [the demo sequence](docs/sequence.md)
+and [the recording guide](docs/operations/demo-recording.md). The manual
+instructions below remain available for other environments.
 
 ## Browser styles
 

@@ -93,6 +93,7 @@ async def _insert_alert(
         .values(
             id=uuid4().hex,
             owner_user_id=alert.owner_user_id,
+            cluster_id=alert.cluster_id,
             fingerprint=fingerprint,
             delivery_key=key,
             source=alert.source,
@@ -103,6 +104,8 @@ async def _insert_alert(
             namespace=alert.namespace,
             workload=alert.workload,
             pod=alert.pod,
+            container=alert.container,
+            service=alert.service,
             summary=alert.summary,
             description=alert.description,
             labels=alert.labels,
@@ -127,6 +130,7 @@ async def _create_investigation(
     investigation = InvestigationRow(
         id=uuid4().hex,
         owner_user_id=alert.owner_user_id,
+        cluster_id=alert.cluster_id,
         fingerprint=fingerprint,
         status="pending",
         alertname=alert.alertname,
@@ -147,6 +151,7 @@ async def _create_investigation(
         .values(
             id=investigation.id,
             owner_user_id=investigation.owner_user_id,
+            cluster_id=investigation.cluster_id,
             fingerprint=investigation.fingerprint,
             status=investigation.status,
             alertname=investigation.alertname,

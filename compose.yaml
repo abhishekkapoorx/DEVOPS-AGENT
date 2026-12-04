@@ -29,7 +29,8 @@ services:
       dockerfile: agent_server/api/Dockerfile
     env_file: .env
     environment:
-      WEBHOOK_TOKEN: "${WEBHOOK_TOKEN:-}"
+        # Keep a legacy local value out of the API; monitoring credentials are separate.
+        WEBHOOK_TOKEN: ""
     ports:
       - "8000:8000"
     depends_on:

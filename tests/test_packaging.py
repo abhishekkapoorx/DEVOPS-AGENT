@@ -25,3 +25,14 @@ def test_server_extra_covers_server_requirements_and_ci_installs_it():
     assert server_requirements <= server_extra
     assert {"argon2-cffi", "fastapi", "sqlalchemy", "langchain-core"} <= server_extra
     assert '".[cli,server,test]"' in workflow
+
+
+def test_package_discovery_includes_cli_runtime_packages():
+    from setuptools import find_packages
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    package_config = project["tool"]["setuptools"]["packages"]["find"]
+
+    packages = find_packages(ROOT, include=package_config["include"])
+
+    assert {"agent_cli", "agent_core", "agent_protocol"} <= set(packages)

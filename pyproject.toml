@@ -57,7 +57,7 @@ markers = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["agent_protocol*", "agent_cli*"]
+include = ["agent_core*", "agent_protocol*", "agent_cli*"]
 
 [tool.setuptools.package-data]
 agent_cli = ["bin/*/*.exe", "bin/*/LICENSE*", "bin/*/UNLICENSE*"]

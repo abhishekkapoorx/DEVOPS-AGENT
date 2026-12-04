@@ -6,8 +6,10 @@ Kubernetes evidence, optionally asks a configured language model to form
 hypotheses, verifies that each claim is grounded in collected evidence, and
 stores the report for review. It does not change cluster resources.
 
-Start with [Connect Alertmanager](/docs/investigations/alertmanager) to configure
-alert delivery. A signed-in user can review reports under **Investigations**.
+Start with [Connect a Kubernetes cluster](/docs/investigations/kubernetes-collector)
+to install the tenant-scoped, read-only collector and configure the
+cluster-specific Alertmanager credential. A signed-in user can review reports
+under **Investigations**.
 
 ## Processing lifecycle
 
@@ -19,10 +21,12 @@ alert delivery. A signed-in user can review reports under **Investigations**.
    an investigation, and records audit events. Repeated delivery of the same
    delivery is idempotent; active alerts with the same fingerprint are
    grouped into one investigation with an occurrence count.
-3. **Collect deterministic evidence.** A background worker uses the
-   allow-listed Kubernetes collectors to read pod status, recent events,
-   current and previous logs, workload rollout details, service endpoints,
-   and namespace health. Missing alert labels can make some collectors no-op.
+3. **Collect deterministic evidence.** The server creates a durable job for
+   the cluster bound to the authenticated Alertmanager credential. That
+   cluster's outbound collector reads pod status, recent events, current and
+   previous logs, workload rollout details, service endpoints, and namespace
+   health using its namespace-scoped ServiceAccount. The hosted worker has no
+   Kubernetes credentials. Missing alert labels can make some collectors no-op.
 4. **Analyze and verify.** If a model is configured, the agent proposes
    hypotheses and checks claim citations against the collected evidence.
    Unverifiable claims are dropped. If model analysis is unavailable or
@@ -45,10 +49,11 @@ The current collector set is intentionally read-only and bounded:
 | `kubernetes.endpoints` | Service selector and ready/not-ready endpoint counts. |
 | `kubernetes.namespace_overview` | Namespace pod totals and non-ready pod summaries. |
 
-The collector registry enforces an allowlist, a per-call timeout, a maximum
-number of calls, and a maximum serialized output size. Evidence is redacted
-before persistence. Logs, raw alert payloads, and evidence can contain
-sensitive operational data; keep access to the service and database limited.
+The collector API enforces an allowlist, job expiry and claim leases, schema
+validation, a maximum request and result size, and tenant/cluster/namespace
+matching. Evidence is redacted before persistence. Logs, raw alert payloads,
+and evidence can contain sensitive operational data; keep access to the
+service and database limited.
 
 ## Report contents and access
 
@@ -74,11 +79,11 @@ The implementation is split by responsibility:
   creates or updates investigations.
 - `agent_server/investigations/worker.py` claims queued investigations and
   records completion or retry state.
-- `agent_server/investigations/context.py` defines the collector sequence.
-- `agent_server/investigations/registry.py` applies allowlist, timeout, output
-  bounds, redaction, persistence, and audit behavior.
-- `agent_server/tools/collectors/kubernetes_tools.py` implements the
-  read-only Kubernetes collectors.
+- `agent_server/api/collector.py` authenticates connector calls, claims jobs,
+  validates results, redacts evidence, and records audit events.
+- `agent_collector/` implements the in-cluster, read-only Kubernetes collector.
+- `agent_server/collector_manifests.py` generates the raw YAML, Helm values,
+  and Kustomize ZIP installation packages.
 - `agent_server/investigations/runner.py` coordinates collection, analysis,
   persistence, and the optional Slack briefing.
 - `agent_server/api/settings.py` serves the authenticated investigation pages
@@ -96,9 +101,10 @@ checks, degraded-run handling, and audit coverage.
   worker logs.
 - **Report is degraded:** inspect the recorded reason. Model configuration is
   optional; Kubernetes evidence can still be collected without model analysis.
-- **Evidence is missing:** check that the alert contains useful `namespace`,
-  `pod`, `container`, `service`, or workload labels and that the server's
-  Kubernetes identity has the necessary read permissions.
-- **Manifest downloads fail:** generated, token-bearing installation artifacts
-  are available only in the authenticated Integrations flow. See the
-  [Alertmanager setup guide](/docs/investigations/alertmanager).
+- **Evidence is missing:** check that the alert used the cluster-specific
+  webhook token, the namespace is allowlisted, the collector is connected, and
+  its generated Role/RoleBinding is installed. See the
+  [collector guide](/docs/investigations/kubernetes-collector).
+- **Manifest downloads fail:** confirm the cluster is active and you are signed
+  in as its owner. Personalized packages contain credentials and are served
+  with no-store caching.

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 import os
+import re
 import secrets
 from typing import Any
 
@@ -12,8 +13,15 @@ from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, Requ
 from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 
 from agent_server.alertmanager_manifests import helm_values, kustomize_bundle, operator_manifest
+from agent_server.collector_manifests import (
+    COLLECTOR_CHART_VERSION,
+    helm_values_yaml as collector_helm_values_yaml,
+    kustomize_bundle as collector_kustomize_bundle,
+    raw_manifest as collector_raw_manifest,
+)
 from agent_server.auth_sessions import AuthSessionService, AuthenticatedUser
 from agent_server.integrations import (
     SLACK_PROVIDER,
@@ -244,6 +252,7 @@ def create_settings_router(
         store = require_secret_store()
         webhooks = await store.list_webhook_secrets(user.user_id)
         resources = await store.list_resource_secrets(user.user_id)
+        clusters = await store.list_kubernetes_clusters(user.user_id)
         return templates.TemplateResponse(
             request=request,
             name="settings.html",
@@ -253,7 +262,140 @@ def create_settings_router(
                 "resources": resources,
                 "mask_secret": mask_secret,
                 "new_webhook_secret": None,
+                "clusters": clusters,
             },
+        )
+
+    @router.post("/settings/clusters", include_in_schema=False)
+    async def create_kubernetes_cluster_page(
+        request: Request,
+        name: str = Form(min_length=1, max_length=128),
+        namespaces: str = Form(min_length=1, max_length=4096),
+        user: AuthenticatedUser = Depends(browser_user),
+    ):
+        display_name = name.strip()
+        namespace_list = sorted(
+            set(item.strip() for item in namespaces.split(",") if item.strip())
+        )
+        dns_label = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+        if not display_name or not namespace_list or len(namespace_list) > 50:
+            raise HTTPException(status_code=422, detail="Provide a cluster name and 1-50 namespaces")
+        if not dns_label.fullmatch(display_name):
+            raise HTTPException(status_code=422, detail="Cluster name must be a lowercase DNS label")
+        if any(not dns_label.fullmatch(namespace) for namespace in namespace_list):
+            raise HTTPException(status_code=422, detail="Namespaces must be valid Kubernetes namespace names")
+
+        store = require_secret_store()
+        try:
+            cluster, _collector_token, webhook_token = await store.create_kubernetes_cluster(
+                user.user_id, display_name, namespace_list
+            )
+        except IntegrityError as error:
+            raise HTTPException(status_code=409, detail="A cluster with this name is already registered") from error
+        endpoint = webhook_endpoint(request)
+        return templates.TemplateResponse(
+            request=request,
+            name="settings.html",
+            context={
+                "title": "Secrets and webhooks",
+                "webhooks": await store.list_webhook_secrets(user.user_id),
+                "resources": await store.list_resource_secrets(user.user_id),
+                "clusters": await store.list_kubernetes_clusters(user.user_id),
+                "mask_secret": mask_secret,
+                "new_webhook_secret": None,
+                "new_cluster": cluster,
+                "cluster_webhook_token": webhook_token,
+                "webhook_endpoint": endpoint,
+                "collector_chart_version": COLLECTOR_CHART_VERSION,
+                "alertmanager_config": _alertmanager_config(webhook_token, endpoint),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get(
+        "/settings/collector-manifests/{cluster_id}/{manifest_format}",
+        include_in_schema=False,
+    )
+    async def download_collector_manifest(
+        cluster_id: str,
+        manifest_format: str,
+        request: Request,
+        user: AuthenticatedUser = Depends(browser_user),
+    ):
+        store = require_secret_store()
+        cluster = await store.get_kubernetes_cluster(user.user_id, cluster_id)
+        if cluster is None or cluster.revoked_at is not None:
+            raise HTTPException(status_code=404, detail="Cluster not found or revoked")
+        token = await store.decrypt_kubernetes_cluster_token(cluster)
+        api_url = os.getenv("DEVOPS_AGENT_PUBLIC_BASE_URL", str(request.base_url)).rstrip("/")
+        values = {
+            "api_url": api_url,
+            "cluster_id": cluster.id,
+            "token": token,
+            "namespaces": list(cluster.namespaces),
+        }
+        if manifest_format == "raw":
+            content = collector_raw_manifest(**values)
+            filename = f"devops-agent-collector-{cluster.display_name}.yaml"
+            media_type = "application/yaml"
+        elif manifest_format == "helm":
+            content = collector_helm_values_yaml(**values)
+            filename = f"devops-agent-collector-{cluster.display_name}-values.yaml"
+            media_type = "application/yaml"
+        elif manifest_format == "kustomize":
+            content = collector_kustomize_bundle(**values)
+            filename = f"devops-agent-collector-{cluster.display_name}-kustomize.zip"
+            media_type = "application/zip"
+        else:
+            raise HTTPException(status_code=404, detail="Unknown collector manifest format")
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+                "Pragma": "no-cache",
+            },
+        )
+
+    @router.post("/settings/clusters/{cluster_id}/revoke", include_in_schema=False)
+    async def revoke_kubernetes_cluster_page(
+        cluster_id: str,
+        user: AuthenticatedUser = Depends(browser_user),
+    ):
+        await require_secret_store().revoke_kubernetes_cluster(user.user_id, cluster_id)
+        return RedirectResponse("/settings", status_code=status.HTTP_303_SEE_OTHER)
+
+    @router.post("/settings/clusters/{cluster_id}/rotate", include_in_schema=False)
+    async def rotate_kubernetes_cluster_page(
+        request: Request,
+        cluster_id: str,
+        user: AuthenticatedUser = Depends(browser_user),
+    ):
+        store = require_secret_store()
+        rotated = await store.rotate_kubernetes_cluster(user.user_id, cluster_id)
+        if rotated is None:
+            raise HTTPException(status_code=404, detail="Cluster not found or revoked")
+        cluster, webhook_token = rotated
+        return templates.TemplateResponse(
+            request=request,
+            name="settings.html",
+            context={
+                "title": "Secrets and webhooks",
+                "webhooks": await store.list_webhook_secrets(user.user_id),
+                "resources": await store.list_resource_secrets(user.user_id),
+                "clusters": await store.list_kubernetes_clusters(user.user_id),
+                "mask_secret": mask_secret,
+                "new_webhook_secret": None,
+                "new_cluster": cluster,
+                "cluster_webhook_token": webhook_token,
+                "webhook_endpoint": webhook_endpoint(request),
+                "collector_chart_version": COLLECTOR_CHART_VERSION,
+                "alertmanager_config": _alertmanager_config(
+                    webhook_token, webhook_endpoint(request)
+                ),
+            },
+            headers={"Cache-Control": "no-store"},
         )
 
     @router.post("/settings/webhook-secrets", include_in_schema=False)

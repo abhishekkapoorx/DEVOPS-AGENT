@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import json
 import logging
 from datetime import datetime, timezone
@@ -27,13 +26,12 @@ MAX_WEBHOOK_BYTES = 1024 * 1024
 SAFE_HEADERS = ("content-type", "user-agent", "x-forwarded-for", "x-request-id")
 SessionFactory = Any
 IngestAlerts = Callable[[Any, list[NormalizedAlert]], Awaitable[list[IngestResult]]]
-WebhookSecretOwner = Callable[[str], Awaitable[str | None]]
+WebhookSecretOwner = Callable[[str], Awaitable[str | tuple[str, str | None] | None]]
 
 
 def create_webhook_router(
     *,
     session_factory: SessionFactory | None,
-    webhook_token: str | None,
     ingest_alerts_fn: IngestAlerts | None = None,
     webhook_secret_owner: WebhookSecretOwner | None = None,
 ) -> APIRouter:
@@ -53,26 +51,24 @@ def create_webhook_router(
         request_id = request.headers.get("X-Request-ID") or uuid4().hex
         response.headers["X-Request-ID"] = request_id
         log_context = {"request_id": request_id, "webhook": "alertmanager"}
-        owner_user_id = "system" if webhook_token is None and webhook_secret_owner is None else ""
+        if webhook_secret_owner is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Webhook credential storage is unavailable",
+            )
 
         authorization = request.headers.get("Authorization", "")
         scheme, _, supplied = authorization.partition(" ")
-        if webhook_token is not None:
-            valid = scheme.lower() == "bearer" and hmac.compare_digest(supplied, webhook_token)
-            if valid:
-                owner_user_id = "system"
-            elif webhook_secret_owner is not None and scheme.lower() == "bearer":
-                owner_user_id = await webhook_secret_owner(supplied) or ""
-            if not valid and not owner_user_id:
-                logger.warning("rejected webhook authentication", extra=log_context)
-                raise HTTPException(status_code=401, detail="Invalid webhook credentials")
-        elif webhook_secret_owner is not None:
-            if scheme.lower() != "bearer":
-                raise HTTPException(status_code=401, detail="Bearer webhook secret required")
-            owner_user_id = await webhook_secret_owner(supplied) or ""
-            if not owner_user_id:
-                logger.warning("rejected webhook authentication", extra=log_context)
-                raise HTTPException(status_code=401, detail="Invalid webhook credentials")
+        if scheme.lower() != "bearer" or not supplied:
+            raise HTTPException(status_code=401, detail="Bearer webhook secret required")
+        identity = await webhook_secret_owner(supplied)
+        if isinstance(identity, tuple):
+            owner_user_id, cluster_id = identity
+        else:
+            owner_user_id, cluster_id = identity, None
+        if not owner_user_id or owner_user_id == "system":
+            logger.warning("rejected webhook authentication", extra=log_context)
+            raise HTTPException(status_code=401, detail="Invalid webhook credentials")
 
         content_length = request.headers.get("content-length")
         if content_length is not None:
@@ -119,6 +115,7 @@ def create_webhook_router(
             session.add(
                 RawWebhookRow(
                     owner_user_id=owner_user_id,
+                    cluster_id=cluster_id,
                     received_at=received_at,
                     headers=headers,
                     body=decoded,
@@ -130,7 +127,7 @@ def create_webhook_router(
                 try:
                     normalized.append(
                         normalize_alert(raw_alert, context).model_copy(
-                            update={"owner_user_id": owner_user_id}
+                            update={"owner_user_id": owner_user_id, "cluster_id": cluster_id}
                         )
                     )
                 except ValidationError as exc:

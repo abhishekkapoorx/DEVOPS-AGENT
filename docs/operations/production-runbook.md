@@ -14,6 +14,18 @@
 2. Check `/health/ready`, sign in a canary user, start a conversation, and complete a locally executed tool request.
 3. Verify `DEVOPS_AGENT_ENABLE_MCP_AGENTS` is false. If true, startup must fail clearly.
 4. Confirm the server starts without MCP dependencies and does not import indexing/RAG modules.
+5. For a collector release, push a `vMAJOR.MINOR.PATCH` tag. The collector
+   release workflow builds the multi-architecture image, packages and pushes
+   the versioned Helm chart to GHCR, and creates/updates a GitHub Release with
+   the chart archive.
+6. Set `DEVOPS_AGENT_COLLECTOR_CHART_VERSION` on the API to the published
+   chart version before generating customer values. Optionally set
+   `DEVOPS_AGENT_COLLECTOR_IMAGE` to an explicit image reference; otherwise the
+   generated raw/Kustomize manifests use the matching versioned GHCR image.
+7. Make the collector image and chart packages public in GitHub Packages if
+   customer clusters should pull them without registry credentials. Verify
+   the tagged chart install and image pull in a test cluster before enabling
+   customer onboarding.
 
 ## Security and retention
 

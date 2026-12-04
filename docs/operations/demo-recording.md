@@ -17,7 +17,29 @@ Not the fixture sender. The fixture sender is only a fallback (see the end).
 
 Record the setup (steps 1–2) off-camera or time-lapse. The interesting part is steps 3–6.
 
-## 1. Pre-flight (do before you press Record)
+## Fast startup
+
+From the repository root in PowerShell, run:
+
+```powershell
+.\scripts\dev.ps1 setup
+.\scripts\dev.ps1 demo-start
+```
+
+The launcher performs the backend, kind/Boutique, monitoring, and collector
+startup described below, then opens the long-running collector and
+port-forward terminals. On first use, sign in, register the cluster, download
+the private values file, and enter the cluster-specific webhook token when
+prompted. Keep those terminals open; use [the sequence guide](../sequence.md)
+for injection, revert, and CLI commands. The detailed manual setup below is a
+troubleshooting reference when not using the launcher.
+
+The launcher saves the hidden token prompt to the ignored `.env.monitoring`
+file. After rotating cluster credentials, run
+`.\scripts\dev.ps1 monitoring-refresh` to update the Alertmanager Secret and
+Helm release with the new token.
+
+## 1–3. Manual pre-flight reference (launcher users can skip these sections)
 
 Terminal A — cluster + boutique (PowerShell):
 
@@ -50,7 +72,7 @@ cd D:\Projects\DEVOPS-AGENT
 Copy-Item .env.example .env
 ```
 
-In `.env`, set at minimum: `OPENAI_API_KEY` (or your chosen provider key), `DEVOPS_AGENT_ACCESS_TOKEN_SECRET` (≥32 chars), `ENCRYPTION_KEY` (base64 of exactly 32 bytes, e.g. `openssl rand -base64 32`; required for website-created webhook credentials and Slack integration), and a model. Set `WEBHOOK_TOKEN` to the website-issued token in step 2. Compose keeps this monitoring token out of the API's shared-token configuration so the API can resolve its per-user owner.
+In `.env`, set at minimum: `OPENAI_API_KEY` (or your chosen provider key), `DEVOPS_AGENT_ACCESS_TOKEN_SECRET` (≥32 chars), `ENCRYPTION_KEY` (base64 of exactly 32 bytes, e.g. `openssl rand -base64 32`; required for website-created webhook credentials and Slack integration), and a model. Keep the cluster's `whsec_...` token in `.env.monitoring`, not `.env`. The API has no global webhook-token or system-traffic fallback.
 
 ```powershell
 docker compose --env-file .env up --build -d
@@ -58,51 +80,39 @@ docker compose --env-file .env ps
 docker compose --env-file .env logs -f api worker
 ```
 
-**Make the worker able to read the cluster.** The Compose `worker` image does not mount a kubeconfig, and `deploy/monitoring/README.md`'s claim that it "uses the developer kubeconfig" is currently inaccurate. Without this, `ReadOnlyKube.from_environment()` fails, `tools=[]`, and the investigation has no evidence. Flatten the kubeconfig and rewrite the kind API address so it is reachable from inside Docker:
+**Run the collector locally for this demo.** The hosted worker does not read the cluster kubeconfig. Register `kind-demo-cluster` with namespace `default` in **Settings → Secrets & webhooks**, copy the cluster-specific Alertmanager token, and download the Helm values file. Do not store the token in `.env`. In Terminal C, enter the token only for the monitoring installation:
+
+```bash
+cd /d/Projects/DEVOPS-AGENT
+read -rsp 'Cluster Alertmanager token: ' ALERTMANAGER_CLUSTER_TOKEN; export ALERTMANAGER_CLUSTER_TOKEN; echo
+./scripts/monitoring_up.sh
+unset ALERTMANAGER_CLUSTER_TOKEN
+```
+
+In Terminal D (PowerShell), run the collector source using the host kubeconfig and the downloaded private values file:
 
 ```powershell
-kubectl config use-context kind-demo-cluster
-kubectl config view --raw --flatten |
-  ForEach-Object {
-    if ($_ -match '^(\s*)certificate-authority-data:\s*.*$') {
-      $matches[1] + 'insecure-skip-tls-verify: true'
-    } elseif ($_ -match 'https://127\.0\.0\.1:') {
-      $_ -replace 'https://127\.0\.0\.1:', 'https://host.docker.internal:'
-    } else {
-      $_
-    }
-  } |
-  Set-Content kubeconfig-demo.yaml
+cd D:\Projects\DEVOPS-AGENT
+kubectl config current-context # expect kind-demo-cluster
+.\.venv\Scripts\python.exe -m pip install -r requirements-collector.txt
+.\.venv\Scripts\python.exe -m agent_collector.local_runner `
+  --values "$HOME\Downloads\devops-agent-collector-kind-demo-cluster-values.yaml" `
+  --kubeconfig "$HOME\.kube\config"
 ```
 
-Create `compose.demo.yaml` in the repo root (do not commit the generated kubeconfig):
-
-```yaml
-services:
-  worker:
-    volumes:
-      - ./kubeconfig-demo.yaml:/root/.kube/config:ro
-```
-
-Start with both files:
-
-```powershell
-docker compose -f compose.yaml -f compose.demo.yaml --env-file .env up --build -d
-```
+Keep Terminal D open while recording. The cluster status in Settings should show a recent **last seen** time. This is a demo-only host runner: access is limited by the host kubeconfig, not a Pod ServiceAccount. It does not need a GHCR image. Production installs use the in-cluster collector and namespace-scoped RBAC.
 
 Terminal C — Git Bash (the monitoring scripts are bash):
 
 ```bash
 cd /d/Projects/DEVOPS-AGENT
-# Set WEBHOOK_TOKEN in the root .env to the website-issued token (step 2).
-./scripts/monitoring_up.sh
 kubectl port-forward -n monitoring svc/monitoring-kube-prometheus-alertmanager 9093:9093
 kubectl port-forward -n monitoring svc/monitoring-grafana 3000:80
 # Grafana: http://localhost:3000 — admin / adminPass124
 # Dashboard: "Incident Lab - Online Boutique" (kube-state-metrics signals)
 ```
 
-`monitoring_up.sh` does: `helm repo add/update`, creates the `incident-webhook-token` Secret and the operator TLS Secret, then installs the pinned `kube-prometheus-stack` chart with `deploy/monitoring/values.yaml`, and applies the Prometheus rules, Grafana dashboard, and read-only RBAC. Grafana, Prometheus, Alertmanager, and kube-state-metrics are enabled; node-exporter is disabled. The receiver in `deploy/monitoring/values.yaml` posts firing **and** resolved alerts to `http://host.docker.internal:8000/webhook/alertmanager` with the bearer token mounted from the Secret.
+`monitoring_up.sh` reads the cluster credential from `.env.monitoring`, installs the pinned `kube-prometheus-stack` chart, creates the Alertmanager token Secret and operator TLS Secret, then applies the Prometheus rules, Grafana dashboard, and a legacy read-only RBAC sample. The local host collector does not use that sample ServiceAccount. Grafana, Prometheus, Alertmanager, and kube-state-metrics are enabled; node-exporter is disabled. Alertmanager sends firing **and** resolved alerts to `http://host.docker.internal:8000/webhook/alertmanager` with the cluster-specific token mounted from the Secret. The API resolves this database-backed token to the registered tenant and cluster.
 
 ### The two monitoring stacks — do not mix them up
 
@@ -124,14 +134,21 @@ kubectl port-forward -n monitoring svc/monitoring-kube-prometheus-prometheus 909
 # rules: http://localhost:9090/api/v1/rules ; live alerts: http://localhost:9090/api/v1/alerts
 ```
 
-## 2. Wire the webhook to your user (60 s, pre-record)
+## 2. Register the cluster and Alertmanager identity (manual path)
 
 1. Open `http://127.0.0.1:8000`, sign up / sign in.
-2. **Settings → Secrets & webhooks** → create a webhook secret. Copy the token *now* (shown once, `whsec_...`) and the endpoint (`http://127.0.0.1:8000/webhook/alertmanager`).
-3. Set that token as `WEBHOOK_TOKEN` in the root `.env` and run `scripts/monitoring_up.sh`. The script uses it to create the Kubernetes Secret; Compose does not pass it to the API as a global token, so the API resolves the user from the saved website-issued credential.
+2. **Settings → Secrets & webhooks** → register `kind-demo-cluster` with namespace `default`. Copy the cluster-specific Alertmanager token (`whsec_...`) and download the private collector Helm values file.
+3. Keep the cluster token in `.env.monitoring`, not `.env`. Run `scripts/monitoring_up.sh` after rotating a cluster credential so the Alertmanager Secret is refreshed.
 4. Optional but recommended for the closing shot: **Settings → Integrations → Slack**, add a user-owned Slack destination (`https://hooks.slack.com/services/...`) so the briefing lands in a channel. `SLACK_WEBHOOK_URL` as an env var is deliberately not supported.
 
-## 3. Capture the healthy baseline (pre-record, Git Bash)
+For this local demo, start the repository-source collector in Terminal D with
+`python -m agent_collector.local_runner --values <downloaded-values.yaml>
+--kubeconfig "$HOME\.kube\config"`. It avoids GHCR and uses the host
+kubeconfig; production deployment runs the collector inside the cluster with
+its generated namespace-scoped ServiceAccount and RBAC. The detailed command
+and CLI prompt flow are in [docs/sequence.md](../sequence.md).
+
+## 3. Capture the healthy baseline (manual path)
 
 ```bash
 cd /d/Projects/DEVOPS-AGENT/incident-investigation-lab
@@ -147,17 +164,18 @@ The snapshot writes sanitized JSON (`.yaml` extension) into `scenarios/baseline/
 
 | Time | Shot | Action / command | What to say |
 |---|---|---|---|
-| 0:00–0:30 | Architecture diagram or three terminals | — | "Boutique in kind; kube-prometheus-stack alerts into our webhook; worker investigates read-only." |
+| 0:00–0:30 | Architecture diagram or terminals A–D | — | "Boutique and a local source collector use kind; Alertmanager sends a cluster-bound alert to the API; the worker analyzes evidence read-only." |
 | 0:30–1:00 | Terminal A | `kubectl -n default get pods` | "All services healthy, load generator driving traffic." |
 | 1:00–1:30 | Browser :8081 | Show storefront | "Real user-facing app, not a mock." |
-| 1:30–2:00 | Terminal C (Git Bash) | `export NAMESPACE=default; ./scenarios/run.sh 01-crashloop-missing-env inject` | "One reversible change: remove `PRODUCT_CATALOG_SERVICE_ADDR` from checkoutservice." |
+| 1:30–2:00 | PowerShell | `.\scripts\dev.ps1 inject -Scenario 01-crashloop-missing-env` | "One reversible change: remove `PRODUCT_CATALOG_SERVICE_ADDR` from checkoutservice." |
 | 2:00–2:30 | Terminal A → Grafana :3000 | `kubectl -n default get pods -l app=checkoutservice`; `kubectl -n default logs deploy/checkoutservice --tail=40`; open **Incident Lab - Online Boutique** | "CrashLoopBackOff, startup panic naming the missing env var — and the same signal appears live in Grafana." |
 | 2:30–3:30 | Prometheus :9090 → Alertmanager :9093 | `curl -s http://localhost:9090/api/v1/alerts | jq '.data.alerts[].labels.alertname'`; then show Alertmanager `/#/alerts`, `KubePodCrashLooping`, `namespace=default` | "kube-state-metrics → 15 s rule evaluation, `for: 30 s`, group_wait 10 s — alert fires." Note: this takes ~45–75 s; start the injection before the segment or cut the wait. |
-| 3:30–3:45 | Terminal B | `docker compose --env-file .env logs -f api worker` | "Webhook accepted → 202 → ingestion dedups and creates one investigation → worker claims it." The transition is also visible as `investigation_created`, `investigation_claimed` and `collector_completed` rows in `audit_log`. |
-| 3:45–4:15 | Browser :8000/investigations | Open the newest investigation | "Evidence IDs, cited hypotheses, rule-based confidence — not vibes." |
-| 4:15–4:45 | Slack (if configured) | Show the briefing | "Same findings posted to Slack. Read-only: no remediation attempted." |
-| 4:45–5:15 | Terminal A | `kubectl -n default get events --sort-by=.lastTimestamp | tail -20` | "Optional: show the raw cluster signals the agent correlated." |
-| 5:15–5:45 | Terminal C | `./scenarios/run.sh 01-crashloop-missing-env revert`; `./scenarios/run.sh status` | "Revert restores the saved Deployment and waits for rollout." |
+| 3:30–3:45 | Terminal B | `docker compose --env-file .env logs -f api worker` | "Webhook accepted → 202 → investigation persisted → worker queues a collector job." Audit events include `investigation_created`, `investigation_claimed`, and `collector_job_created`. |
+| 3:45–4:00 | Terminal D | Watch the local collector output | "The local source collector polls, reads the failing pod and submits its bounded evidence; the API accepts the result with HTTP 202." |
+| 4:00–4:30 | Browser :8000/investigations | Open the newest investigation | "Six collector sources, evidence IDs, and grounded hypotheses; the report says exactly what the pod logs and events showed." |
+| 4:30–5:00 | Slack (if configured) | Show the briefing | "Same findings posted to Slack. Read-only: no remediation attempted." |
+| 5:00–5:20 | Terminal A | `kubectl -n default get events --sort-by=.lastTimestamp | Select-Object -Last 20` | "Optional: compare the source cluster events with the evidence captured in the report." |
+| 5:20–5:45 | PowerShell | `.\scripts\dev.ps1 revert -Scenario 01-crashloop-missing-env`; `.\scripts\dev.ps1 scenario-status` | "Revert restores the saved Deployment and waits for rollout." |
 | 5:45–6:00 | Alertmanager UI | Resolved state | "send_resolved closes the investigation." |
 
 ## 5. Verification commands (keep these in the speaker notes)
@@ -201,21 +219,21 @@ Scenario `05-latency-extra-latency-env` is **fixture-only**: there is no stable 
     docker pull "$img" && kind load docker-image "$img" --name demo-cluster
   done
   ```
-  Then run the install steps from section 1 with `bash -c` (not `bash -lc` — a login shell drops the Docker `kubectl` shim from PATH on Windows). If a prior attempt left a failed release, clean it first with `helm uninstall monitoring -n monitoring --no-hooks` and delete any leftover `monitoring-kube-prometheus-admission-create` Job.
+  Then rerun `.\scripts\dev.ps1 demo-start`. If a prior attempt left a failed release, clean it first with `helm uninstall monitoring -n monitoring --no-hooks` and delete any leftover `monitoring-kube-prometheus-admission-create` Job.
 - **Silent gap after injection**: the rules use `interval: 15s`, `for: 30s`, `group_wait: 10s`. Start the injection before the camera is on the Alertmanager tab, or cut the dead air.
 - **Deduplication**: `DEDUP_COOLDOWN_SECONDS=300`. Re-running the same fingerprint within 5 minutes of resolution reopens the same investigation instead of creating a new one. For a clean retake, bump the cooldown, change the alert labels, or wait it out.
 - **Exact duplicate deliveries** are idempotent (`delivery_key`); do not expect a new row from resending the identical fixture.
-- **Owner mismatch**: in this repo's Compose setup, `WEBHOOK_TOKEN` is for Alertmanager only and the API resolves the website-issued token to its owner. A separately configured API-wide shared token is assigned to `system`.
+- **Cluster association**: use the active cluster-specific `whsec_...` credential in Alertmanager. A generic user webhook secret has no cluster association, so it cannot create collector jobs for Kubernetes evidence.
 - **No LLM key / verifier drops all claims**: the worker still completes as `completed_degraded` and posts the deterministic context pack. This is a feature — mention the graceful fallback rather than treating it as a failure.
 - **`scripts/validate_live.sh`** is not runnable as-is on this Compose setup: Compose does not publish Postgres on 5432, so the script's `psql $DATABASE_URL` will fail. Use the `docker compose exec postgres psql` commands above.
-- **Cleanup after the take**: `./scenarios/run.sh all-revert`, stop port-forwards, and `docker compose --env-file .env down` if you are finished.
+- **Cleanup after the take**: run `.\scripts\dev.ps1 demo-stop`; it prompts you to stop the collector/port-forward terminals, reverts active scenarios, and stops Compose while retaining the kind cluster and monitoring release for the next run.
 
 ## 6b. Implementation reality — what you can honestly claim
 
 - `alertmanager-webhook-spec.md` is **stale**: it calls ingestion a placeholder. The current code implements dedup, durable queue, worker, six read-only Kubernetes collectors, verifier, Slack and the report UI. Claim the implemented pipeline, not the spec.
 - The webhook → ingestion handoff is a FastAPI in-process `BackgroundTask` (the raw webhook is committed first). The durable queue starts at the `investigations` row. Do not describe a message broker.
 - LLM analysis is optional. With no provider key, or when the verifier keeps zero claims, the worker records `completed_degraded` with a deterministic, evidence-citing context pack. This is the designed fallback; show it rather than hiding it.
-- Read-only means read-only: `ReadOnlyKube` has no create/update/delete/exec. No remediation is attempted. If the worker cannot build a Kubernetes client, evidence collection is empty — check `investigation_evidence` before the take.
+- Read-only means read-only: the production collector has no write/exec or Secret-read RBAC. The local demo runner uses the host kubeconfig, so use only the disposable kind cluster and do not grant it broader host access than needed. No remediation is attempted. Check `investigation_evidence` and the collector result before claiming evidence was collected.
 - Collectors need `namespace` and workload/pod labels. All live rules populate them; hand-written fixture payloads must too.
 - Fixture payloads must use `"version": "4"` as a **string**; numeric `4` is rejected with 422.
 
@@ -224,7 +242,7 @@ Scenario `05-latency-extra-latency-env` is **fixture-only**: there is no stable 
 Send a scenario fixture directly to the webhook (Git Bash, from repo root):
 
 ```bash
-WEBHOOK_URL=http://127.0.0.1:8000 WEBHOOK_TOKEN='<token>' \
+WEBHOOK_URL=http://127.0.0.1:8000 ALERTMANAGER_CLUSTER_TOKEN='<token>' \
   ./scripts/send_fixture.sh incident-investigation-lab/scenarios/01-crashloop-missing-env/alert_fixture.json
 ```
 

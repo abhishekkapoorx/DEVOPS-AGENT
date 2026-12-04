@@ -20,6 +20,7 @@ class FakeSecretRepository:
     def __init__(self):
         self.webhooks = []
         self.resources = []
+        self.clusters = []
 
     async def create_webhook_secret(self, user_id, name):
         row = SimpleNamespace(id="webhook-1", user_id=user_id, name=name, created_at=datetime.now(timezone.utc), last_used_at=None)
@@ -28,6 +29,27 @@ class FakeSecretRepository:
 
     async def list_webhook_secrets(self, user_id):
         return self.webhooks
+
+    async def create_kubernetes_cluster(self, user_id, name, namespaces):
+        cluster = SimpleNamespace(
+            id="cluster-1", owner_user_id=user_id, display_name=name,
+            namespaces=namespaces, last_seen_at=None, revoked_at=None,
+        )
+        self.clusters.append(cluster)
+        return cluster, "k8sconn_test", "whsec_cluster"
+
+    async def list_kubernetes_clusters(self, user_id):
+        return [cluster for cluster in self.clusters if cluster.owner_user_id == user_id]
+
+    async def get_kubernetes_cluster(self, user_id, cluster_id):
+        return next((cluster for cluster in self.clusters if cluster.id == cluster_id and cluster.owner_user_id == user_id), None)
+
+    async def decrypt_kubernetes_cluster_token(self, cluster):
+        return "k8sconn_test"
+
+    async def rotate_kubernetes_cluster(self, user_id, cluster_id):
+        cluster = await self.get_kubernetes_cluster(user_id, cluster_id)
+        return (cluster, "whsec_rotated") if cluster else None
 
     async def revoke_webhook_secret(self, user_id, secret_id):
         return True
@@ -76,6 +98,51 @@ def test_settings_page_generates_one_time_webhook_secret():
     assert "Workspace" in response.text
     assert response.text.count('aria-label="Primary navigation"') == 1
     assert store.webhooks[0].name == "kind-alertmanager"
+
+
+def test_kubernetes_cluster_page_generates_owner_scoped_install_artifacts():
+    client, store = _client()
+
+    response = client.post(
+        "/settings/clusters",
+        data={"name": "production", "namespaces": "payments,checkout"},
+    )
+
+    assert response.status_code == 200
+    assert "whsec_cluster" in response.text
+    assert store.clusters[0].namespaces == ["checkout", "payments"]
+    assert "github.com/abhishekkapoorx/DEVOPS-AGENT/releases/download/v0.1.0" in response.text
+    raw = client.get("/settings/collector-manifests/cluster-1/raw")
+    helm = client.get("/settings/collector-manifests/cluster-1/helm")
+    kustomize = client.get("/settings/collector-manifests/cluster-1/kustomize")
+
+    assert raw.status_code == helm.status_code == kustomize.status_code == 200
+    assert "k8sconn_test" in raw.text
+    assert helm.headers["content-type"] == "application/yaml"
+    assert 'clusterId: "cluster-1"' in helm.text
+    assert kustomize.headers["content-type"] == "application/zip"
+
+
+def test_other_user_cannot_download_cluster_credentials():
+    client, _ = _client()
+    client.post("/settings/clusters", data={"name": "production", "namespaces": "payments"})
+    client.cookies.set("devops_access_token", issue_access_token("test-secret", "user-2"))
+
+    response = client.get("/settings/collector-manifests/cluster-1/raw")
+
+    assert response.status_code == 404
+
+
+def test_cluster_credential_rotation_invalidates_old_package_and_shows_new_webhook_token():
+    client, _ = _client()
+    client.post("/settings/clusters", data={"name": "production", "namespaces": "payments"})
+
+    response = client.post("/settings/clusters/cluster-1/rotate")
+
+    assert response.status_code == 200
+    assert "whsec_rotated" in response.text
+    assert "/settings/collector-manifests/cluster-1/raw" in response.text
+    assert response.headers["cache-control"] == "no-store"
 
 
 def test_settings_page_offers_all_alertmanager_installation_formats():

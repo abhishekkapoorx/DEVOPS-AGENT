@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import logging
-import os
+
 import re
 from pathlib import Path
 from typing import Callable
@@ -26,6 +26,7 @@ from agent_server.run_worker import AgentRunWorker
 from agent_server.conversation_titles import ConversationTitleGenerator
 from agent_server.local_tool_broker import LocalToolBroker
 from .auth_routes import create_auth_router
+from .collector import create_collector_router
 from .settings import create_settings_router
 from .website import create_website_router
 from .webhook import create_webhook_router
@@ -115,14 +116,12 @@ def create_app(
     metrics: HttpMetrics | None = None,
     database_engine=None,
     database_sessions=None,
-    webhook_token: str | None = None,
     webhook_ingest_alerts=None,
     secret_repository=None,
     website_accounts=None,
 ) -> FastAPI:
     """Create an API with auth and storage adapters supplied by deployment."""
 
-    webhook_token = webhook_token if webhook_token is not None else os.getenv("WEBHOOK_TOKEN") or None
     worker = run_worker or AgentRunWorker(
         runtime=runtime,
         conversations=conversations,
@@ -160,17 +159,14 @@ def create_app(
     app.state.runs = runs
     app.state.conversations = conversations
     app.state.run_worker = worker
-    if webhook_token is None:
-        logger.warning("WEBHOOK_TOKEN is unset; Alertmanager webhook auth is disabled")
     broker = local_tool_broker or (tool_executor if isinstance(tool_executor, LocalToolBroker) else None)
     app.add_middleware(CorrelationMetricsMiddleware, metrics=request_metrics)
     app.include_router(create_auth_router(auth_service))
     app.include_router(
         create_webhook_router(
             session_factory=database_sessions,
-            webhook_token=webhook_token,
             ingest_alerts_fn=webhook_ingest_alerts,
-            webhook_secret_owner=(secret_repository.find_webhook_owner if secret_repository else None),
+            webhook_secret_owner=(secret_repository.find_webhook_identity if secret_repository else None),
         )
     )
     if database_sessions is not None:
@@ -182,6 +178,13 @@ def create_app(
                 template_dir=Path(__file__).resolve().parent.parent / "templates",
             )
         )
+        if secret_repository is not None:
+            app.include_router(
+                create_collector_router(
+                    sessions=database_sessions,
+                    secret_repository=secret_repository,
+                )
+            )
 
     def authenticate(
         authorization: str | None = Header(default=None),

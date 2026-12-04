@@ -18,6 +18,7 @@ COPY pyproject.toml README.md ./
 COPY agent_core agent_core
 COPY agent_protocol agent_protocol
 COPY agent_server agent_server
+COPY deploy/collector deploy/collector
 COPY --from=ui-assets /ui/agent_server/static/app.css agent_server/static/app.css
 COPY alembic.ini ./
 COPY migrations migrations

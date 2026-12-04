@@ -22,7 +22,33 @@
     <details class="mt-[18px] text-xs text-muted"><summary class="cursor-pointer">Preview receiver configuration</summary><pre class="ui-code-block mt-3"><code>{{ alertmanager_config }}</code></pre></details>
   </section>
   {% endif %}
+  <h2 class="mt-7 mb-3 text-base font-semibold">Kubernetes investigation clusters</h2>
+  <p class="ui-intro">Register a cluster once. Install the read-only collector with a generated package; cluster credentials stay in the cluster.</p>
+  {% if new_cluster %}
+  <section class="my-[20px] border border-brand/35 bg-brand/[0.04] p-[18px]" aria-labelledby="cluster-created-title">
+    <h3 id="cluster-created-title" class="mb-2 text-base font-semibold">{{ new_cluster.display_name }} registered</h3>
+    <p class="ui-intro">This cluster's Alertmanager token is shown once. Keep it private.</p>
+    <p><strong>Webhook endpoint</strong><br><code>{{ webhook_endpoint }}</code></p>
+    <p><strong>Bearer token</strong><br><code>{{ cluster_webhook_token }}</code></p>
+    <p class="ui-intro">Use this cluster-specific token in Alertmanager. For the local demo, save it as <code>ALERTMANAGER_CLUSTER_TOKEN</code> in the ignored <code>.env.monitoring</code> file, not the API <code>.env</code>.</p>
+    <p class="ui-intro">Choose one generated collector package. Each contains the required deployment and read-only namespace RBAC.</p>
+    <ul>
+      <li><a href="/settings/collector-manifests/{{ new_cluster.id }}/raw">Download one-file YAML</a> — apply with <code>kubectl apply -f</code>.</li>
+      <li><a href="/settings/collector-manifests/{{ new_cluster.id }}/helm">Download Helm values</a> — use with the GitHub-hosted chart.</li>
+      <li><a href="/settings/collector-manifests/{{ new_cluster.id }}/kustomize">Download Kustomize bundle</a> — extract and apply with <code>kubectl apply -k</code>.</li>
+    </ul>
+    <details class="mt-[18px] text-xs text-muted"><summary class="cursor-pointer">Install the chart directly from GitHub</summary><p>Download the personalized values file above, then run:</p><pre class="ui-code-block mt-3"><code>helm upgrade --install devops-agent-collector https://github.com/abhishekkapoorx/DEVOPS-AGENT/releases/download/v{{ collector_chart_version }}/devops-agent-collector-{{ collector_chart_version }}.tgz --namespace devops-agent-system --create-namespace --values .\devops-agent-collector-{{ new_cluster.display_name }}-values.yaml</code></pre></details>
+    <p><a href="/docs/investigations/kubernetes-collector">Collector installation guide</a></p>
+  </section>
+  {% endif %}
+  <form method="post" action="/settings/clusters">
+    <label class="ui-field">Cluster name<input class="ui-input" name="name" placeholder="production-east" required maxlength="128"></label>
+    <label class="ui-field">Allowed namespaces (comma-separated)<input class="ui-input" name="namespaces" placeholder="payments,checkout" required maxlength="4096"></label>
+    <button class="ui-button" type="submit">Register Kubernetes cluster</button>
+  </form>
+  <ul class="m-0 list-disc pl-[22px]">{% for cluster in clusters|default([]) %}<li class="mb-3">{{ cluster.display_name }} — namespaces: {{ cluster.namespaces|join(", ") }}{% if cluster.last_seen_at %}; last seen {{ cluster.last_seen_at }}{% else %}; collector not connected{% endif %}{% if cluster.revoked_at %}; revoked{% else %}<form class="ml-2.5 inline" method="post" action="/settings/clusters/{{ cluster.id }}/rotate"><button class="ui-button ui-button-secondary min-h-[30px] w-auto px-2 py-1 text-xs" type="submit">Rotate credentials</button></form><form class="ml-2.5 inline" method="post" action="/settings/clusters/{{ cluster.id }}/revoke"><button class="ui-button ui-button-secondary min-h-[30px] w-auto px-2 py-1 text-xs" type="submit">Revoke</button></form>{% endif %}</li>{% else %}<li class="mb-3">No Kubernetes clusters registered.</li>{% endfor %}</ul>
   <h2 class="mt-7 mb-3 text-base font-semibold">Alertmanager webhooks</h2>
+  <p class="ui-intro">Generic webhook secrets are account-owned but are not linked to a Kubernetes cluster. Use the cluster-specific token above when you need collector evidence.</p>
   <form method="post" action="/settings/webhook-secrets">
     <label class="ui-field">Name<input class="ui-input" name="name" placeholder="kind-alertmanager" required maxlength="128"></label>
     <button class="ui-button" type="submit">Generate webhook secret</button>

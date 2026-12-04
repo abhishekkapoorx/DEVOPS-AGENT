@@ -6,9 +6,11 @@ The API and worker run in Docker Compose on the host. Alertmanager runs inside k
 
 ## Start
 
-Set `WEBHOOK_TOKEN` in the root `.env`, or set it in the shell environment.
-Use the website-issued `whsec_...` value when investigations should belong to
-your signed-in account. The monitoring scripts use only `WEBHOOK_TOKEN`.
+Keep `WEBHOOK_TOKEN` blank in the root `.env` so the API does not treat the
+cluster credential as a global/system token. Enter the cluster-specific
+website-issued `whsec_...` token in the shell that runs the monitoring setup.
+The monitoring scripts use it only to create the Alertmanager Kubernetes
+Secret.
 
 ```bash
 ./scripts/monitoring_up.sh
@@ -40,4 +42,12 @@ Demo `for` durations are 30 seconds. Production alerting should use longer durat
 
 The live script requires `kubectl`, `curl`, `psql`, a reachable kind cluster, a running API/worker, and a port-forwarded Alertmanager. It is intentionally not a CI test.
 
-The read-only ServiceAccount in `rbac-readonly.yaml` is for an in-cluster worker deployment. The current worker runs through Compose and uses the developer kubeconfig; the collector adapter requires no Kubernetes write permission.
+For the local end-to-end demo, run the repository-source collector on the host
+with the private values file from Settings and the host kubeconfig. See
+[`docs/sequence.md`](../../docs/sequence.md) for the collector command and CLI
+prompts. No cluster kubeconfig is mounted into the backend worker. Production
+collector deployments run in-cluster with generated namespace-scoped
+ServiceAccounts and read-only RBAC. The current `monitoring_up.sh` still applies
+`rbac-readonly.yaml` as a legacy demo sample; the local collector does not use
+that ServiceAccount. Avoid treating this cluster-wide sample as the production
+collector's generated namespace-scoped permissions.

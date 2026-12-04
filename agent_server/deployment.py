@@ -38,7 +38,6 @@ class Settings:
     model_provider: str
     model_name: str
     model_base_url: str | None
-    webhook_token: str | None
     encryption_key: str | None
 
     @classmethod
@@ -89,7 +88,6 @@ class Settings:
             model_provider=provider,
             model_name=os.getenv("DEVOPS_AGENT_MODEL_NAME", "gpt-4o-mini"),
             model_base_url=os.getenv("DEVOPS_AGENT_MODEL_BASE_URL") or None,
-            webhook_token=os.getenv("WEBHOOK_TOKEN") or None,
             encryption_key=os.getenv("ENCRYPTION_KEY") or None,
         )
 
@@ -160,7 +158,6 @@ def create_api_from_environment() -> FastAPI:
         local_tool_broker=local_tools,
         database_engine=engine,
         database_sessions=sessions,
-        webhook_token=settings.webhook_token,
         secret_repository=secret_repository,
         website_accounts=account_service,
     )

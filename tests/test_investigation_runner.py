@@ -21,7 +21,6 @@ async def test_runner_can_be_constructed_with_injected_adapters():
     runner = InvestigationRunner(lambda: None, slack=SlackPoster("https://hooks.slack.test"))
 
     assert runner.slack is not None
-    assert runner.kube_factory is not None
 
 
 @pytest.mark.asyncio
@@ -89,22 +88,6 @@ class FakeSessions:
 
 @pytest.mark.asyncio
 async def test_runner_posts_to_owner_integration_and_skips_when_missing(monkeypatch):
-    def no_tools(kube):
-        return []
-
-    async def fake_context_pack(alert, investigation_id, registry):
-        return ContextPack(
-            investigation_id=investigation_id,
-            alertname=alert.alertname,
-            namespace=alert.namespace,
-            workload=alert.workload,
-            severity=alert.severity,
-            summary=alert.summary,
-        )
-
-    monkeypatch.setattr("agent_server.investigations.runner.default_kubernetes_tools", no_tools)
-    monkeypatch.setattr("agent_server.investigations.runner.build_context_pack", fake_context_pack)
-
     calls = []
 
     class RecordingPoster:
@@ -116,9 +99,6 @@ async def test_runner_posts_to_owner_integration_and_skips_when_missing(monkeypa
             return True
 
     monkeypatch.setattr("agent_server.investigations.runner.SlackPoster", RecordingPoster)
-
-    async def no_kube():
-        return object()
 
     def make_investigation(owner):
         now = datetime.now(timezone.utc)
@@ -153,7 +133,6 @@ async def test_runner_posts_to_owner_integration_and_skips_when_missing(monkeypa
     investigation, sessions, session = make_investigation("user-1")
     runner = InvestigationRunner(
         sessions,
-        kube_factory=no_kube,
         slack_destination=FakeSlackDestination({"user-1": "https://hooks.slack.test/user-1"}),
     )
     await runner(investigation)
@@ -165,7 +144,6 @@ async def test_runner_posts_to_owner_integration_and_skips_when_missing(monkeypa
     investigation, sessions, session = make_investigation("user-2")
     runner = InvestigationRunner(
         sessions,
-        kube_factory=no_kube,
         slack_destination=FakeSlackDestination({}),
     )
     await runner(investigation)

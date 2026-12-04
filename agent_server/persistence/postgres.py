@@ -133,6 +133,9 @@ class RawWebhookRow(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: uuid4().hex)
     owner_user_id: Mapped[str] = mapped_column(String(255), index=True, default="system")
+    cluster_id: Mapped[str | None] = mapped_column(
+        ForeignKey("kubernetes_clusters.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     headers: Mapped[dict] = mapped_column(JSONB)
     body: Mapped[dict] = mapped_column(JSONB)
@@ -158,6 +161,7 @@ class InvestigationRow(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: uuid4().hex)
     owner_user_id: Mapped[str] = mapped_column(String(255), index=True, default="system")
+    cluster_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     fingerprint: Mapped[str] = mapped_column(String(64), index=True)
     status: Mapped[str] = mapped_column(String(32), index=True)
     alertname: Mapped[str] = mapped_column(String(255))
@@ -189,6 +193,7 @@ class AlertRow(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: uuid4().hex)
     owner_user_id: Mapped[str] = mapped_column(String(255), index=True, default="system")
+    cluster_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     fingerprint: Mapped[str] = mapped_column(String(64), index=True)
     delivery_key: Mapped[str] = mapped_column(String(64), unique=True)
     source: Mapped[str] = mapped_column(String(64), index=True)
@@ -199,6 +204,8 @@ class AlertRow(Base):
     namespace: Mapped[str | None] = mapped_column(String(255), nullable=True)
     workload: Mapped[str | None] = mapped_column(String(255), nullable=True)
     pod: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    container: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    service: Mapped[str | None] = mapped_column(String(255), nullable=True)
     summary: Mapped[str] = mapped_column(Text)
     description: Mapped[str] = mapped_column(Text)
     labels: Mapped[dict] = mapped_column(JSONB)
@@ -233,6 +240,7 @@ class InvestigationEvidenceRow(Base):
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: uuid4().hex)
+    cluster_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     investigation_id: Mapped[str] = mapped_column(
         ForeignKey("investigations.id", ondelete="CASCADE"), index=True
     )
@@ -253,11 +261,66 @@ class WebhookSecretRow(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     user_id: Mapped[str] = mapped_column(String(255), index=True)
+    cluster_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(128))
     secret_hash: Mapped[str] = mapped_column(String(64), unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class KubernetesClusterRow(Base):
+    __tablename__ = "kubernetes_clusters"
+    __table_args__ = (
+        Index(
+            "uq_kubernetes_clusters_owner_name_active",
+            "owner_user_id",
+            "display_name",
+            unique=True,
+            postgresql_where=text("revoked_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(String(255), index=True)
+    display_name: Mapped[str] = mapped_column(String(128))
+    namespaces: Mapped[list] = mapped_column(JSONB)
+    connector_token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    connector_token_ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
+    connector_token_nonce: Mapped[bytes] = mapped_column(LargeBinary)
+    key_version: Mapped[str] = mapped_column(String(32))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CollectorJobRow(Base):
+    __tablename__ = "collector_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'claimed', 'completed', 'failed', 'expired')",
+            name="ck_collector_jobs_status",
+        ),
+        Index("ix_collector_jobs_cluster_status_created", "cluster_id", "status", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(String(255), index=True)
+    cluster_id: Mapped[str] = mapped_column(ForeignKey("kubernetes_clusters.id", ondelete="CASCADE"), index=True)
+    investigation_id: Mapped[str] = mapped_column(ForeignKey("investigations.id", ondelete="CASCADE"), index=True)
+    namespace: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    workload: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    pod: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    container: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    service: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    result: Mapped[dict | list | None] = mapped_column(JSONB, nullable=True)
+    error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class UserSecretRow(Base):
