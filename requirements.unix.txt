@@ -83,7 +83,7 @@ jsonschema_rs==0.29.1
 keyring==25.6.0
 langchain==1.0.3
 langchain-anthropic==1.0.3
-langchain-classic==1.0.0
+langchain-classic==1.0.7
 langchain-community==0.4.1
 langchain-core==1.0.4
 langchain-experimental==0.3.4
