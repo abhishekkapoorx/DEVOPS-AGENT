@@ -29,10 +29,13 @@ class AgentRequest:
     available_tools: Sequence[Mapping[str, Any]] = ()
     correlation_id: str = ""
     traceparent: str | None = None
+    attempt: int = 1
 
     def __post_init__(self) -> None:
         if not self.user_id or not self.conversation_id or not self.run_id:
             raise ValueError("user_id, conversation_id, and run_id are required")
+        if self.attempt < 1:
+            raise ValueError("attempt must be positive")
         if not self.message.strip():
             raise ValueError("message must not be empty")
 

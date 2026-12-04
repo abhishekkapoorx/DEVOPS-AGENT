@@ -206,6 +206,104 @@ async def test_worker_executes_registered_tool_and_returns_result_to_runtime():
 
 
 @pytest.mark.asyncio
+async def test_worker_resumes_runtime_after_last_permitted_tool_round():
+    repository = InMemoryConversationRepository()
+    conversation = await repository.create("user-1", "test")
+    run, _ = await repository.create_or_get_run(
+        "user-1", conversation.id, "key-1", "hash-1", "check git"
+    )
+
+    class Runtime:
+        async def run(self, request):
+            if not request.tool_results:
+                return AgentResponse(
+                    message="",
+                    tool_calls=(AgentToolCall(
+                        call_id="call-1",
+                        name="git.status",
+                        arguments={"repository_id": "repo-1"},
+                    ),),
+                )
+            assert request.tool_results[0]["call_id"] == "call-1"
+            return AgentResponse(message="The working tree is clean.")
+
+    class Tools:
+        async def execute(self, *, name, version, arguments, context):
+            return ToolResult(
+                call_id=context.call_id,
+                name=name,
+                status="succeeded",
+                output={"status": "clean"},
+            )
+
+    worker = AgentRunWorker(
+        runtime=Runtime(),
+        conversations=repository,
+        runs=repository,
+        tool_executor=Tools(),
+        max_tool_rounds=1,
+    )
+    await worker.run_once()
+
+    restored = await repository.get_run("user-1", run.id)
+    assert restored is not None and restored.state == "completed"
+    assert restored.message == "The working tree is clean."
+
+
+@pytest.mark.asyncio
+async def test_worker_accepts_follow_up_message_after_tool_round_limit():
+    repository = InMemoryConversationRepository()
+    conversation = await repository.create("user-1", "test")
+
+    class Runtime:
+        async def run(self, request):
+            if request.message == "exhaust the tool limit":
+                call_number = len(request.tool_results) + 1
+                return AgentResponse(
+                    message="",
+                    tool_calls=(AgentToolCall(
+                        call_id=f"call-{call_number}",
+                        name="git.status",
+                    ),),
+                )
+            assert [item["content"] for item in request.history] == [
+                "exhaust the tool limit"
+            ]
+            return AgentResponse(message="Continuing from the previous request.")
+
+    class Tools:
+        async def execute(self, *, name, version, arguments, context):
+            return ToolResult(
+                call_id=context.call_id,
+                name=name,
+                status="succeeded",
+                output={"status": "clean"},
+            )
+
+    worker = AgentRunWorker(
+        runtime=Runtime(),
+        conversations=repository,
+        runs=repository,
+        tool_executor=Tools(),
+        max_tool_rounds=1,
+    )
+    limited_run, _ = await repository.create_or_get_run(
+        "user-1", conversation.id, "first", "hash-first", "exhaust the tool limit"
+    )
+    await worker.run_once()
+    limited_run = await repository.get_run("user-1", limited_run.id)
+    assert limited_run is not None and limited_run.state == "failed"
+
+    follow_up, _ = await repository.create_or_get_run(
+        "user-1", conversation.id, "second", "hash-second", "continue"
+    )
+    await worker.run_once()
+    follow_up = await repository.get_run("user-1", follow_up.id)
+    assert follow_up is not None and follow_up.state == "completed"
+    assert follow_up.message == "Continuing from the previous request."
+
+
+@pytest.mark.asyncio
 async def test_worker_persists_streaming_model_and_redacted_tool_events():
     repository = InMemoryConversationRepository()
     conversation = await repository.create("user-1", "streaming")

@@ -37,7 +37,9 @@ class LangGraphRuntime:
 
     async def _run(self, request: AgentRequest, *, on_event) -> AgentResponse:
 
-        thread_id = _thread_id(request.user_id, request.conversation_id)
+        thread_id = _thread_id(
+            request.user_id, request.conversation_id, request.run_id, request.attempt
+        )
         history = tuple(_history_message(item) for item in request.history)
         checkpointer = getattr(self._agent, "checkpointer", None)
         if checkpointer is not None:
@@ -45,8 +47,8 @@ class LangGraphRuntime:
                 {"configurable": {"thread_id": thread_id}}
             )
             if checkpoint is not None:
-                # The stable thread already owns its message history. Replaying the
-                # database history would append every prior message a second time.
+                # This attempt's checkpoint already owns its message history.
+                # Replaying the database history would append prior messages twice.
                 history = ()
         arguments = {
             "user_id": request.user_id,
@@ -95,10 +97,10 @@ def _history_message(item: Any) -> BaseMessage:
     raise ValueError(f"Unsupported conversation history role: {role!r}")
 
 
-def _thread_id(user_id: str, conversation_id: str) -> str:
-    """Derive an opaque, stable, user-scoped checkpoint thread identifier."""
+def _thread_id(user_id: str, conversation_id: str, run_id: str, attempt: int) -> str:
+    """Derive an opaque checkpoint thread identifier scoped to one run attempt."""
 
-    value = f"{user_id}\0{conversation_id}".encode()
+    value = f"{user_id}\0{conversation_id}\0{run_id}\0{attempt}".encode()
     return hashlib.sha256(value).hexdigest()
 
 

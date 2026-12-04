@@ -42,7 +42,7 @@ class AgentRunWorker:
         max_concurrency: int = 4,
         tool_executor: ToolExecutor | None = None,
         conversation_title_generator: ConversationTitleGenerator | None = None,
-        max_tool_rounds: int = 8,
+        max_tool_rounds: int = 20,
         tool_scopes_for_user: Callable[[str], frozenset[str]] = lambda _user_id: frozenset(),
     ) -> None:
         if lease_seconds < 3 or poll_interval <= 0 or max_concurrency < 1 or max_tool_rounds < 1:
@@ -136,11 +136,12 @@ class AgentRunWorker:
                 available_tools = await list_tools(context=catalog_context)
             tool_results: list[dict[str, Any]] = []
             tool_calls: list[dict[str, Any]] = []
-            for _round in range(self.max_tool_rounds):
+            for _round in range(self.max_tool_rounds + 1):
                 request = AgentRequest(
                         user_id=run.user_id,
                         conversation_id=run.conversation_id,
                         run_id=run.id,
+                        attempt=run.attempt,
                         message=run.input_message,
                         history=persisted_history,
                         tool_results=tuple(tool_results),
@@ -185,6 +186,8 @@ class AgentRunWorker:
                         run.user_id, run.id, self.worker_id, result.message, tool_calls
                     )
                     return
+                if _round == self.max_tool_rounds:
+                    raise RuntimeError("Agent exceeded the configured Tool Call round limit")
                 if self.tool_executor is None:
                     raise RuntimeError("Local Tool Service helper is not connected")
                 for call in result.tool_calls:
@@ -237,7 +240,6 @@ class AgentRunWorker:
                         }
                     )
                     tool_results.append(serialized_result)
-            raise RuntimeError("Agent exceeded the configured Tool Call round limit")
         except RunLeaseLost:
             # The lease expired and another worker owns the retry.
             return

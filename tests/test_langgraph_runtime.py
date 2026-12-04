@@ -111,6 +111,46 @@ async def test_runtime_does_not_replay_database_history_when_checkpoint_exists()
 
 
 @pytest.mark.asyncio
+async def test_runtime_rebuilds_history_for_a_new_attempt_of_the_same_run():
+    class Checkpointer:
+        threads = set()
+
+        async def aget_tuple(self, config):
+            thread_id = config["configurable"]["thread_id"]
+            if thread_id in self.threads:
+                return object()
+            self.threads.add(thread_id)
+            return None
+
+    class CheckpointedAgent(FakeAgent):
+        checkpointer = Checkpointer()
+
+    agent = CheckpointedAgent()
+    runtime = LangGraphRuntime(agent=agent)
+    request = AgentRequest(
+        user_id="user-1",
+        conversation_id="conversation-1",
+        run_id="run-1",
+        message="current turn",
+        history=({"role": "user", "content": "earlier question"},),
+    )
+
+    await runtime.run(request)
+    await runtime.run(request)
+    assert agent.kwargs["history"] == ()
+
+    await runtime.run(AgentRequest(
+        user_id="user-1",
+        conversation_id="conversation-1",
+        run_id="run-1",
+        attempt=2,
+        message="current turn",
+        history=({"role": "user", "content": "earlier question"},),
+    ))
+    assert [item.content for item in agent.kwargs["history"]] == ["earlier question"]
+
+
+@pytest.mark.asyncio
 async def test_runtime_reconstructs_history_when_no_checkpoint_exists():
     class Checkpointer:
         async def aget_tuple(self, config):
