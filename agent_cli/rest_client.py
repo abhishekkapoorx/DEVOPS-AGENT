@@ -107,6 +107,19 @@ class RestAgentClient:
             raise RestApiError(502, "Agent API returned an invalid conversation list")
         return response
 
+    def list_investigations(self) -> list[dict[str, Any]]:
+        response = self._json_request("GET", "/v1/investigations")
+        if not isinstance(response, list) or any(not isinstance(item, dict) for item in response):
+            raise RestApiError(502, "Agent API returned an invalid investigation list")
+        return response
+
+    def get_investigation(self, investigation_id: str) -> dict[str, Any]:
+        path = f"/v1/investigations/{urllib.parse.quote(investigation_id, safe='')}"
+        response = self._json_request("GET", path)
+        if not isinstance(response, dict) or response.get("id") != investigation_id:
+            raise RestApiError(502, "Agent API returned an invalid investigation")
+        return response
+
     def create_conversation(self, title: str = DEFAULT_CONVERSATION_TITLE) -> dict[str, Any]:
         response = self._json_request("POST", "/v1/conversations", {"title": title[:200]})
         if not isinstance(response, dict) or not isinstance(response.get("id"), str):

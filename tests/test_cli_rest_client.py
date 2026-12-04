@@ -2,7 +2,7 @@ import io
 import json
 import urllib.error
 
-from agent_cli.rest_client import RestAgentClient
+from agent_cli.rest_client import RestAgentClient, RestApiError
 
 
 class FakeResponse:
@@ -117,6 +117,60 @@ def test_rest_client_renames_a_conversation_using_the_rest_contract():
 
     assert result["title"] == "New title"
     assert len(observed) == 1
+
+
+def test_rest_client_lists_and_fetches_investigations_using_authenticated_api_contract():
+    requests = []
+
+    def opener(request, *, timeout):
+        requests.append(request)
+        path = request.full_url.split("example.test", 1)[1]
+        assert request.get_header("Authorization") == "Bearer access"
+        if request.method == "GET" and path == "/v1/investigations":
+            return _json_response([{"id": "inv-1", "alertname": "HighLatency"}])
+        if request.method == "GET" and path == "/v1/investigations/inv%2Fone":
+            return _json_response({"id": "inv/one", "result": {"summary": "latency"}})
+        raise AssertionError(f"unexpected request {request.method} {path}")
+
+    client = RestAgentClient(
+        "https://example.test",
+        access_token=lambda: "access",
+        refresh_access_token=lambda: None,
+        opener=opener,
+    )
+
+    assert client.list_investigations() == [
+        {"id": "inv-1", "alertname": "HighLatency"}
+    ]
+    assert client.get_investigation("inv/one") == {
+        "id": "inv/one",
+        "result": {"summary": "latency"},
+    }
+    assert len(requests) == 2
+
+
+def test_rest_client_surfaces_missing_investigation_as_api_error():
+    def opener(request, *, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url, 404, "not found", {}, io.BytesIO(
+                b'{"detail":"Investigation not found"}'
+            )
+        )
+
+    client = RestAgentClient(
+        "https://example.test",
+        access_token=lambda: "access",
+        refresh_access_token=lambda: None,
+        opener=opener,
+    )
+
+    try:
+        client.get_investigation("missing")
+    except RestApiError as error:
+        assert error.status_code == 404
+        assert str(error) == "Investigation not found"
+    else:
+        raise AssertionError("missing investigation should be reported")
 
 
 def test_rest_client_refreshes_access_token_after_401():

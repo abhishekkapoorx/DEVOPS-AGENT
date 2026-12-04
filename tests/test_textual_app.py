@@ -12,6 +12,7 @@ from agent_cli.auth import TokenResponse
 from agent_cli.textual_app import (
     ConversationPickerScreen,
     ExportConversationScreen,
+    InvestigationPickerScreen,
     TextualAgentApp,
     ToolApprovalScreen,
 )
@@ -50,6 +51,11 @@ class FakeClient:
         self.renamed = []
         self.sent = []
         self.cancelled = []
+        self.investigations = []
+        self.investigation_details = {}
+        self.investigation_list_error = None
+        self.investigation_fetch_error = None
+        self.investigation_fetches = []
 
     def list_conversations(self):
         return list(self.conversations)
@@ -182,6 +188,17 @@ class FakeClient:
     def cancel_run(self, run_id):
         self.cancelled.append(run_id)
         return {"status": "cancelled"}
+
+    def list_investigations(self):
+        if self.investigation_list_error:
+            raise self.investigation_list_error
+        return list(self.investigations)
+
+    def get_investigation(self, investigation_id):
+        self.investigation_fetches.append(investigation_id)
+        if self.investigation_fetch_error:
+            raise self.investigation_fetch_error
+        return self.investigation_details[investigation_id]
 
 
 class FakeSelectionStore:
@@ -527,6 +544,124 @@ async def test_slash_commands_create_rename_list_and_resume_conversations():
         expected_id = client.conversations[1]["id"]
         assert app.selected_conversation_id == expected_id
         assert store.selected == expected_id
+
+
+@pytest.mark.asyncio
+async def test_fix_command_selects_investigation_and_sends_report_with_extra_instructions():
+    client = FakeClient()
+    client.investigations = [
+        {"id": "inv-1", "alertname": "FirstAlert", "namespace": "payments", "status": "resolved"},
+        {"id": "inv-2", "alertname": "SecondAlert", "namespace": "orders", "status": "firing"},
+    ]
+    client.investigation_details["inv-2"] = {
+        "id": "inv-2",
+        "result": {"summary": "A deployment is failing"},
+        "evidence": [{"source": "kubernetes.events", "summary": "CrashLoopBackOff"}],
+    }
+    app = TextualAgentApp(
+        FakeAuth(tokens=token()), lambda _tokens: client,
+        FakeSelectionStore(selected="conversation-1"),
+    )
+
+    async with app.run_test(size=(110, 40)) as pilot:
+        await pilot.pause(0.2)
+        composer = app.query_one("#message", Input)
+        composer.value = "/fix focus on the rollout and add a regression test"
+        await pilot.press("enter")
+        await pilot.pause(0.1)
+
+        assert isinstance(app.screen, InvestigationPickerScreen)
+        assert app.screen.query_one("#investigation-options", OptionList).option_count == 2
+        await pilot.press("down", "enter")
+        await pilot.pause(0.2)
+
+        assert client.investigation_fetches == ["inv-2"]
+        prompt = client.sent[-1][0]
+        assert "focus on the rollout and add a regression test" in prompt
+        assert '"CrashLoopBackOff"' in prompt
+        assert "Investigation report JSON" in prompt
+        assert client.sent[-1][1] == "conversation-1"
+
+
+@pytest.mark.asyncio
+async def test_fix_command_replaces_thinking_indicator_from_interrupted_restored_run():
+    client = FakeClient()
+    client.investigations = [{"id": "inv-1", "alertname": "FrontendNotReady"}]
+    client.investigation_details["inv-1"] = {
+        "id": "inv-1",
+        "result": {"summary": "Frontend pod is not ready"},
+    }
+    app = TextualAgentApp(
+        FakeAuth(tokens=token()),
+        lambda _tokens: client,
+        FakeSelectionStore(selected="conversation-1"),
+    )
+
+    async with app.run_test(size=(110, 40)) as pilot:
+        await pilot.pause(0.2)
+        await app._show_agent_thinking("Agent is continuing…")
+        assert len(app.query("#agent-thinking")) == 1
+
+        await app._cmd_fix("")
+        assert isinstance(app.screen, InvestigationPickerScreen), render_widget(
+            app.query_one("#status", Static)
+        )
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+
+        assert client.investigation_fetches == ["inv-1"]
+        assert client.sent
+        assert "Frontend pod is not ready" in client.sent[-1][0]
+
+
+@pytest.mark.asyncio
+async def test_fix_command_reports_empty_or_failed_investigation_fetches_without_asking_agent():
+    client = FakeClient()
+    app = TextualAgentApp(FakeAuth(tokens=token()), lambda _tokens: client)
+
+    async with app.run_test(size=(110, 40)) as pilot:
+        await pilot.pause(0.2)
+        composer = app.query_one("#message", Input)
+        composer.value = "/fix"
+        await pilot.press("enter", "enter")
+        await pilot.pause(0.1)
+
+        assert "No investigations available" in render_widget(app.query_one("#status", Static))
+        assert client.sent == []
+
+        client.investigations = [{"id": "missing", "alertname": "Gone"}]
+        client.investigation_fetch_error = LookupError("Investigation not found")
+        composer.value = "/fix"
+        await pilot.press("enter", "enter", "enter")
+        await pilot.pause(0.1)
+
+        assert client.investigation_fetches == ["missing"]
+        assert "Could not fetch investigation missing" in render_widget(
+            app.query_one("#status", Static)
+        )
+        assert "Investigation not found" in render_widget(app.query_one("#status", Static))
+        assert client.sent == []
+
+        client.investigations = [{"alertname": "Malformed"}]
+        composer.value = "/fix"
+        await pilot.press("enter")
+        await pilot.pause(0.1)
+
+        assert "invalid investigation list" in render_widget(
+            app.query_one("#status", Static)
+        )
+        assert client.sent == []
+
+        client.investigation_list_error = RuntimeError("service unavailable")
+        composer.value = "/fix try again"
+        await pilot.press("enter")
+        await pilot.pause(0.1)
+
+        assert "Could not load investigations" in render_widget(
+            app.query_one("#status", Static)
+        )
+        assert "service unavailable" in render_widget(app.query_one("#status", Static))
+        assert client.sent == []
 
 
 @pytest.mark.asyncio

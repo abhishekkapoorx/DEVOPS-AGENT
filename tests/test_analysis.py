@@ -4,7 +4,7 @@ import pytest
 
 from agent_server.investigations.analysis import analyze_context
 from agent_server.investigations.evidence import ContextPack, Evidence
-from agent_server.investigations.hypotheses import HypothesisResponse
+from agent_server.investigations.hypotheses import HypothesisResponse, verify_hypotheses
 from agent_server.investigations.llm import FakeLLMClient
 
 
@@ -81,9 +81,22 @@ async def test_verifier_keeps_grounded_claim_and_drops_unknown_evidence():
                         "id": "h1",
                         "title": "Memory limit caused OOMKilled",
                         "root_cause_category": "resource",
+                        "explanation": "The pod status reports an OOMKilled termination.",
                         "claims": [
-                            {"text": "recommendationservice was OOMKilled", "evidence_ids": ["ev-oom"]},
+                            {
+                                "text": "recommendationservice was OOMKilled",
+                                "evidence_ids": ["ev-oom"],
+                                "evidence_quotes": [
+                                    {
+                                        "evidence_id": "ev-oom",
+                                        "text": "recommendationservice last terminated reason OOMKilled",
+                                    }
+                                ],
+                            },
                             {"text": "unsupported claim", "evidence_ids": ["missing"]},
+                        ],
+                        "possible_solutions": [
+                            "If the OOMKilled termination is confirmed, compare observed memory use with the configured limit before considering a change."
                         ],
                     }
                 ]
@@ -96,6 +109,60 @@ async def test_verifier_keeps_grounded_claim_and_drops_unknown_evidence():
     assert outcome.verifier.claims_kept == 1
     assert outcome.verifier.claims_dropped == 1
     assert outcome.ranked[0][1].level in {"low", "medium", "high"}
+    hypothesis = outcome.ranked[0][0]
+    assert hypothesis.explanation == "The pod status reports an OOMKilled termination."
+    assert "compare observed memory use" in hypothesis.possible_solutions[0]
+    assert hypothesis.claims[0].evidence_quotes[0].text == (
+        "recommendationservice last terminated reason OOMKilled"
+    )
+
+
+@pytest.mark.asyncio
+async def test_analysis_prompt_requests_readable_solutions_and_specific_evidence():
+    client = FakeLLMClient([HypothesisResponse()])
+
+    await analyze_context(_pack(), client)
+
+    instructions = client.calls[0][0]["content"].lower()
+    assert "possible_solutions" in instructions
+    assert "conditional on the hypothesis being confirmed" in instructions
+    assert "short, exact evidence quotes" in instructions
+    assert "readable, plain-language explanation" in instructions
+
+
+def test_verifier_discards_evidence_quotes_that_are_not_exact_cited_evidence():
+    pack = _pack()
+    pack.evidence[0].summary += "; pod phase Running"
+    response = HypothesisResponse(
+        hypotheses=[
+            {
+                "id": "h1",
+                "title": "OOMKilled termination",
+                "root_cause_category": "resource",
+                "claims": [
+                    {
+                        "text": "recommendationservice was OOMKilled",
+                        "evidence_ids": ["ev-oom"],
+                        "evidence_quotes": [
+                            {
+                                "evidence_id": "ev-oom",
+                                "text": "recommendationservice last terminated reason OOMKilled",
+                            },
+                            {"evidence_id": "ev-oom", "text": "pod phase Running"},
+                            {"evidence_id": "ev-oom", "text": "memory limit was too low"},
+                            {"evidence_id": "other", "text": "unrelated quote"},
+                        ],
+                    }
+                ],
+            }
+        ]
+    )
+
+    verified, _ = verify_hypotheses(response, pack.evidence)
+
+    assert [quote.text for quote in verified.hypotheses[0].claims[0].evidence_quotes] == [
+        "recommendationservice last terminated reason OOMKilled"
+    ]
 
 
 @pytest.mark.asyncio

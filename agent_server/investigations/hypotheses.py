@@ -10,9 +10,15 @@ from pydantic import BaseModel, Field
 from agent_server.investigations.evidence import Evidence
 
 
+class EvidenceQuote(BaseModel):
+    evidence_id: str
+    text: str
+
+
 class Claim(BaseModel):
     text: str
     evidence_ids: list[str] = Field(default_factory=list)
+    evidence_quotes: list[EvidenceQuote] = Field(default_factory=list)
 
 
 class Hypothesis(BaseModel):
@@ -20,6 +26,8 @@ class Hypothesis(BaseModel):
     title: str
     root_cause_category: str
     claims: list[Claim] = Field(default_factory=list)
+    explanation: str = ""
+    possible_solutions: list[str] = Field(default_factory=list)
     suggested_next_checks: list[str] = Field(default_factory=list)
 
 
@@ -77,7 +85,20 @@ def verify_hypotheses(
                 report.dropped.append({"hypothesis_id": hypothesis.id, "claim": claim.text, "reason": reason})
             else:
                 report.claims_kept += 1
-                kept_claims.append(claim)
+                valid_quotes = [
+                    quote
+                    for quote in claim.evidence_quotes
+                    if quote.evidence_id in claim.evidence_ids
+                    and quote.evidence_id in evidence_text
+                    and 0 < len(quote.text.strip()) <= 280
+                    and quote.text.strip().lower() in evidence_text[quote.evidence_id]
+                    and _concrete_tokens(claim.text).issubset(
+                        _concrete_tokens(quote.text)
+                    )
+                ]
+                kept_claims.append(
+                    claim.model_copy(update={"evidence_quotes": valid_quotes})
+                )
         if kept_claims:
             kept_hypotheses.append(hypothesis.model_copy(update={"claims": kept_claims}))
     if report.claims_total:
@@ -85,4 +106,11 @@ def verify_hypotheses(
     return HypothesisResponse(hypotheses=kept_hypotheses), report
 
 
-__all__ = ["Claim", "Hypothesis", "HypothesisResponse", "VerifierReport", "verify_hypotheses"]
+__all__ = [
+    "Claim",
+    "EvidenceQuote",
+    "Hypothesis",
+    "HypothesisResponse",
+    "VerifierReport",
+    "verify_hypotheses",
+]

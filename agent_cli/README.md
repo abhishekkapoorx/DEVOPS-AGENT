@@ -30,6 +30,10 @@ remembers the selected conversation ID locally; history remains on the backend.
 A slash-command menu appears above the composer when you type `/`, including in
 the middle of a draft. It filters as you type; use the arrow keys to choose a
 command, Enter to insert it into the draft, or Escape to dismiss the menu.
+A `/fix [extra instructions]` command lists your investigations; choose one
+from the picker to send its full report and any extra instructions to the agent
+in the current chat, where the agent can use its existing tools to make a code
+fix. Missing or unavailable reports are reported without sending the request.
 A new chat remains a local draft
 until the first non-empty prompt is sent. The server generates a title from the
 first prompt for new chats with the default title; generated titles are limited

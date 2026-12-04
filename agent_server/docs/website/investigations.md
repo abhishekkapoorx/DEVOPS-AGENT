@@ -58,9 +58,14 @@ service and database limited.
 ## Report contents and access
 
 A report includes the alert identity and status, occurrence and time metadata,
-evidence summaries, and (when available) ranked hypotheses with evidence
-references and verification metrics. A degraded report includes a reason and
-the deterministic context rather than fabricated analysis.
+evidence summaries, and (when available) ranked hypotheses with a readable
+explanation, evidence-backed claims, short source excerpts, conditional
+possible solutions, and verification metrics. A claim's excerpt is retained
+only when it exactly matches its cited evidence and contains the claim's
+concrete details; older reports without excerpts remain readable through their
+evidence references. Possible solutions are recommendations for responders to
+evaluate, not actions taken by the agent. A degraded report includes a reason
+and the deterministic context rather than fabricated analysis.
 
 - Browser: sign in and open **Investigations**.
 - JSON list: `GET /v1/investigations`.

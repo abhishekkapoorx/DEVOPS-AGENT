@@ -40,9 +40,20 @@ def _messages(pack: ContextPack) -> list[dict[str, str]]:
                 "You are a read-only incident investigator. Produce only grounded hypotheses. "
                 "Every claim must cite one or more evidence IDs. Suggested checks must be read-only. "
                 "Do not invent evidence or claim remediation was performed. "
-                "Return at most three hypotheses with concise claims and checks. "
-                "Make claims extractive: copy short phrases from cited evidence and avoid "
-                "causal explanations or qualifiers not stated in that evidence."
+                "Return at most three hypotheses with concise claims and checks. Give each "
+                "hypothesis a readable, plain-language explanation that distinguishes the "
+                "supported observation from the possible interpretation, using only "
+                "observations in its cited claims. Populate the explanation field with that "
+                "concise explanation. For every claim, include "
+                "one or two short, exact evidence quotes in evidence_quotes, each paired with "
+                "its cited evidence ID. Make claims extractive: use concrete names, states, "
+                "counts, or messages stated in the cited evidence. Avoid causal explanations "
+                "or qualifiers not stated in that evidence. Populate possible_solutions with "
+                "clear, natural-language options for each hypothesis. Keep every solution "
+                "conditional on the hypothesis being confirmed, directly address a supported "
+                "detail, and include a sensible validation or safety check. Do not invent "
+                "configuration values, claim any action was performed, or recommend an "
+                "unverified change as certain."
             ),
         },
         {
