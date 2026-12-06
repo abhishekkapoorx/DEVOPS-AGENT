@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from io import StringIO
+import threading
 
 import pytest
 from rich.console import Console
@@ -13,6 +15,7 @@ from agent_cli.textual_app import (
     ConversationPickerScreen,
     ExportConversationScreen,
     InvestigationPickerScreen,
+    RunAbortConfirmationScreen,
     TextualAgentApp,
     ToolApprovalScreen,
 )
@@ -262,6 +265,294 @@ async def test_empty_input_does_not_create_a_chat_and_first_prompt_refreshes_its
         assert client.created_titles[-1] == "New conversation"
         assert client.sent[-1] == ("Summarize deployment failures", client.created[-1]["id"])
         assert "Generated from first prompt" in render_widget(app.query_one("#status", Static))
+
+
+@pytest.mark.asyncio
+async def test_send_button_submits_the_composer_message():
+    client = FakeClient()
+    app = TextualAgentApp(
+        FakeAuth(tokens=token()),
+        lambda _tokens: client,
+        FakeSelectionStore(selected="conversation-1"),
+    )
+
+    async with app.run_test(size=(110, 40)) as pilot:
+        await pilot.pause(0.2)
+        app.query_one("#message", Input).value = "Show deployment status"
+
+        await pilot.click("#send-button")
+        await pilot.pause(0.2)
+
+        assert client.sent[-1] == ("Show deployment status", "conversation-1")
+
+
+@pytest.mark.asyncio
+async def test_active_run_replaces_send_with_stop_and_cancels_the_run():
+    class BlockingClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.started = threading.Event()
+            self.release = threading.Event()
+            self.finished = threading.Event()
+
+        def ask(self, message, *, conversation_id=None, on_event=None):
+            self.sent.append((message, conversation_id))
+            if on_event:
+                on_event(
+                    {
+                        "type": "running",
+                        "run_id": "run-active",
+                        "data": {"state": "running"},
+                    }
+                )
+            self.started.set()
+            self.release.wait(timeout=3)
+            self.finished.set()
+            return {"message": ""}
+
+        def cancel_run(self, run_id):
+            self.cancelled.append(run_id)
+            return {"status": "cancelled"}
+
+    client = BlockingClient()
+    app = TextualAgentApp(
+        FakeAuth(tokens=token()),
+        lambda _tokens: client,
+        FakeSelectionStore(selected="conversation-1"),
+    )
+
+    async with app.run_test(size=(110, 40)) as pilot:
+        try:
+            await pilot.pause(0.2)
+            app.query_one("#message", Input).value = "Inspect the rollout"
+            await pilot.press("enter")
+            assert await asyncio.to_thread(client.started.wait, 1)
+            await pilot.pause(0.1)
+
+            button = app.query_one("#send-button", Button)
+            assert button.label.plain == "■ Stop"
+
+            await pilot.click(button)
+            await pilot.pause(0.1)
+
+            assert client.cancelled == ["run-active"]
+            assert button.label.plain == "↑ Send"
+            assert "Run aborted" in render_widget(app.query_one("#status", Static))
+        finally:
+            client.release.set()
+            await asyncio.to_thread(client.finished.wait, 1)
+
+
+@pytest.mark.asyncio
+async def test_stop_clicked_before_run_id_waits_for_id_then_aborts():
+    class DelayedRunClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.started = threading.Event()
+            self.publish_run_id = threading.Event()
+            self.release = threading.Event()
+            self.finished = threading.Event()
+
+        def ask(self, message, *, conversation_id=None, on_event=None):
+            self.sent.append((message, conversation_id))
+            self.started.set()
+            self.publish_run_id.wait(timeout=3)
+            if on_event:
+                on_event(
+                    {
+                        "type": "running",
+                        "run_id": "run-late-id",
+                        "data": {"state": "running"},
+                    }
+                )
+            self.release.wait(timeout=3)
+            self.finished.set()
+            return {"message": ""}
+
+        def cancel_run(self, run_id):
+            self.cancelled.append(run_id)
+            return {"status": "cancelled"}
+
+    client = DelayedRunClient()
+    app = TextualAgentApp(
+        FakeAuth(tokens=token()),
+        lambda _tokens: client,
+        FakeSelectionStore(selected="conversation-1"),
+    )
+
+    async with app.run_test(size=(110, 40)) as pilot:
+        try:
+            await pilot.pause(0.2)
+            app.query_one("#message", Input).value = "Inspect this service"
+            await pilot.press("enter")
+            assert await asyncio.to_thread(client.started.wait, 1)
+
+            button = app.query_one("#send-button", Button)
+            assert button.label.plain == "■ Stop"
+            await pilot.click(button)
+            await pilot.pause(0.1)
+            assert button.label.plain == "■ Stopping…"
+
+            client.publish_run_id.set()
+            await pilot.pause(0.2)
+
+            assert client.cancelled == ["run-late-id"]
+            assert button.label.plain == "↑ Send"
+            assert "Run aborted" in render_widget(app.query_one("#status", Static))
+        finally:
+            client.publish_run_id.set()
+            client.release.set()
+            await asyncio.to_thread(client.finished.wait, 1)
+
+
+@pytest.mark.asyncio
+async def test_cancel_failure_keeps_run_active_and_reports_error():
+    class FailingCancelClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.started = threading.Event()
+            self.release = threading.Event()
+            self.finished = threading.Event()
+
+        def ask(self, message, *, conversation_id=None, on_event=None):
+            self.sent.append((message, conversation_id))
+            if on_event:
+                on_event(
+                    {
+                        "type": "running",
+                        "run_id": "run-cancel-error",
+                        "data": {"state": "running"},
+                    }
+                )
+            self.started.set()
+            self.release.wait(timeout=3)
+            self.finished.set()
+            return {"message": ""}
+
+        def cancel_run(self, run_id):
+            self.cancelled.append(run_id)
+            raise RuntimeError("cancel endpoint unavailable")
+
+    client = FailingCancelClient()
+    app = TextualAgentApp(
+        FakeAuth(tokens=token()),
+        lambda _tokens: client,
+        FakeSelectionStore(selected="conversation-1"),
+    )
+
+    async with app.run_test(size=(110, 40)) as pilot:
+        try:
+            await pilot.pause(0.2)
+            app.query_one("#message", Input).value = "Inspect this service"
+            await pilot.press("enter")
+            assert await asyncio.to_thread(client.started.wait, 1)
+            await pilot.pause(0.1)
+
+            button = app.query_one("#send-button", Button)
+            await pilot.click(button)
+            await pilot.pause(0.1)
+
+            assert client.cancelled == ["run-cancel-error"]
+            assert button.label.plain == "■ Stop"
+            assert "Could not stop run" in render_widget(
+                app.query_one("#status", Static)
+            )
+            assert "Run remains active" in render_widget(
+                app.query_one("#run-status", Static)
+            )
+        finally:
+            client.release.set()
+            await asyncio.to_thread(client.finished.wait, 1)
+
+
+@pytest.mark.parametrize("navigation", ["new", "switch"])
+@pytest.mark.asyncio
+async def test_navigation_confirms_abort_and_continues_without_waiting(navigation):
+    class BlockingClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.conversations.append({"id": "conversation-2", "title": "Other chat"})
+            self.started = threading.Event()
+            self.release = threading.Event()
+            self.finished = threading.Event()
+
+        def ask(self, message, *, conversation_id=None, on_event=None):
+            self.sent.append((message, conversation_id))
+            if on_event:
+                on_event(
+                    {
+                        "type": "running",
+                        "run_id": "run-navigation",
+                        "data": {"state": "running"},
+                    }
+                )
+            self.started.set()
+            self.release.wait(timeout=3)
+            self.finished.set()
+            return {"message": "Finished after navigation"}
+
+        def cancel_run(self, run_id):
+            self.cancelled.append(run_id)
+            return {"status": "cancelled"}
+
+    client = BlockingClient()
+    app = TextualAgentApp(
+        FakeAuth(tokens=token()),
+        lambda _tokens: client,
+        FakeSelectionStore(selected="conversation-1"),
+    )
+
+    async with app.run_test(size=(110, 40)) as pilot:
+        try:
+            await pilot.pause(0.2)
+            app.query_one("#message", Input).value = "Inspect this service"
+            await pilot.press("enter")
+            assert await asyncio.to_thread(client.started.wait, 1)
+            await pilot.pause(0.1)
+
+            if navigation == "new":
+                app.action_new_chat()
+            else:
+                app.action_change_chat()
+            await pilot.pause(0.1)
+            assert isinstance(app.screen, RunAbortConfirmationScreen)
+
+            await pilot.click("#keep-running")
+            await pilot.pause(0.1)
+            assert client.cancelled == []
+            assert app.selected_conversation_id == "conversation-1"
+
+            if navigation == "new":
+                app.action_new_chat()
+            else:
+                app.action_change_chat()
+            await pilot.pause(0.1)
+            assert isinstance(app.screen, RunAbortConfirmationScreen)
+
+            await pilot.click("#abort-and-continue")
+            await pilot.pause(0.1)
+
+            assert client.cancelled == ["run-navigation"]
+            assert not client.finished.is_set()
+            if navigation == "new":
+                assert app.selected_conversation_id is None
+            else:
+                assert isinstance(app.screen, ConversationPickerScreen)
+                await pilot.press("down", "enter")
+                await pilot.pause(0.1)
+                assert app.selected_conversation_id == "conversation-2"
+                assert not client.finished.is_set()
+
+            client.release.set()
+            assert await asyncio.to_thread(client.finished.wait, 1)
+            await pilot.pause(0.1)
+            assert all(
+                "Finished after navigation" not in render_widget(entry)
+                for entry in app.query(".entry")
+            )
+        finally:
+            client.release.set()
+            await asyncio.to_thread(client.finished.wait, 1)
 
 
 @pytest.mark.asyncio

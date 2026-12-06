@@ -9,7 +9,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import threading
-from typing import Any, Callable, Protocol
+from typing import Any, Awaitable, Callable, Protocol
 
 from rich.console import Console
 from rich.markdown import Markdown
@@ -96,6 +96,28 @@ class ConversationPickerScreen(ModalScreen[str | None]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+class RunAbortConfirmationScreen(ModalScreen[bool]):
+    CSS = "RunAbortConfirmationScreen { align: center middle; } #run-abort-confirmation { width: 72; height: auto; border: round $accent; padding: 1 2; background: $panel; } #run-abort-buttons { height: 3; align: center middle; }"
+    BINDINGS = [("escape", "cancel", "Keep running")]
+
+    def compose(self) -> ComposeResult:
+        yield Vertical(
+            Static("An agent run is active. Abort it and continue navigating?"),
+            Horizontal(
+                Button("Abort and continue", variant="warning", id="abort-and-continue"),
+                Button("Keep running", id="keep-running"),
+                id="run-abort-buttons",
+            ),
+            id="run-abort-confirmation",
+        )
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "abort-and-continue")
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
 
 
 class InvestigationPickerScreen(ModalScreen[str | None]):
@@ -218,7 +240,9 @@ class TextualAgentApp(App[None]):
         border: round $accent;
         background: $panel;
     }
-    #message { width: 100%; }
+    #composer-row { height: 3; }
+    #message { width: 1fr; }
+    #send-button { min-width: 12; width: auto; }
     .entry { height: auto; margin-bottom: 1; }
     """
 
@@ -245,8 +269,12 @@ class TextualAgentApp(App[None]):
         self.selected_conversation_id: str | None = None
         self._pending_conversation_title: str | None = None
         self._pending_auto_title = False
+        self._run_generation = 0
+        self._run_id_ready = asyncio.Event()
+        self._run_abort_lock = asyncio.Lock()
         self.active_run_id: str | None = None
         self._run_in_progress = False
+        self._run_abort_in_progress = False
         self._run_status_label = ""
         self._tool_activity_cards: dict[str, ToolActivityCard] = {}
         self._subagent_output_text: dict[str, str] = {}
@@ -274,9 +302,11 @@ class TextualAgentApp(App[None]):
             suggestions = OptionList(id="command-suggestions", markup=False)
             suggestions.display = False
             yield suggestions
-            yield SlashCommandInput(
-                placeholder="Message your agent…  (/help for commands)", id="message"
-            )
+            with Horizontal(id="composer-row"):
+                yield SlashCommandInput(
+                    placeholder="Message your agent…  (/help for commands)", id="message"
+                )
+                yield Button("↑ Send", id="send-button", variant="primary")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -285,6 +315,13 @@ class TextualAgentApp(App[None]):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "message":
             self.send_message()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "send-button":
+            if self._run_in_progress:
+                self.run_worker(self._cmd_cancel(""))
+            else:
+                self.send_message()
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id != "message":
@@ -372,7 +409,7 @@ class TextualAgentApp(App[None]):
         if self.client is None:
             return
         if self._run_in_progress:
-            self.query_one("#status", Static).update("Wait for the current run before changing chats")
+            self._confirm_abort_for_navigation(lambda: self._change_chat())
             return
         try:
             self.conversations = await asyncio.to_thread(self.client.list_conversations)
@@ -385,6 +422,28 @@ class TextualAgentApp(App[None]):
             )
         except Exception as error:
             self.query_one("#status", Static).update(f"Could not load chats: {error}")
+
+    def _confirm_abort_for_navigation(
+        self, continuation: Callable[[], Awaitable[None]]
+    ) -> None:
+        self.push_screen(
+            RunAbortConfirmationScreen(),
+            lambda confirmed: self._resolve_abort_confirmation(
+                bool(confirmed), continuation
+            ),
+        )
+
+    def _resolve_abort_confirmation(
+        self, confirmed: bool, continuation: Callable[[], Awaitable[None]]
+    ) -> None:
+        if confirmed:
+            self.run_worker(self._abort_then_navigate(continuation))
+
+    async def _abort_then_navigate(
+        self, continuation: Callable[[], Awaitable[None]]
+    ) -> None:
+        if await self._abort_active_run():
+            await continuation()
 
     def _select_chat(self, conversation_id: str | None) -> None:
         if conversation_id:
@@ -588,6 +647,11 @@ class TextualAgentApp(App[None]):
         content = field.value.strip()
         if not content:
             return
+        if self._run_in_progress:
+            self.query_one("#status", Static).update(
+                "An agent run is active; stop it before sending another message"
+            )
+            return
         field.value = ""
         if content.startswith("/"):
             await self._dispatch_command(content)
@@ -616,16 +680,25 @@ class TextualAgentApp(App[None]):
         await container.mount(self._make_message("You", content))
         self._assistant_content = ""
         self._assistant_bubble = None
-        await self._show_agent_thinking("Agent is thinking…")
+        self._run_generation += 1
+        run_generation = self._run_generation
+        self._run_id_ready = asyncio.Event()
         self.active_run_id = None
+        self._run_abort_in_progress = False
+        await self._show_agent_thinking("Agent is thinking…")
         self._run_in_progress = True
+        self._update_send_button()
         self._run_status_label = ""
         self._tool_activity_cards.clear()
         self._refresh_run_status()
         self.query_one("#status", Static).update("Run in progress")
         try:
             result = await asyncio.to_thread(self.client.ask, content,
-                conversation_id=self.selected_conversation_id, on_event=self._on_agent_event)
+                conversation_id=self.selected_conversation_id,
+                on_event=lambda event: self._on_agent_event(event, run_generation))
+            self._run_id_ready.set()
+            if run_generation != self._run_generation:
+                return
             final = str(result.get("message", ""))
             if final and not self._assistant_content:
                 await self._set_assistant(final)
@@ -633,14 +706,21 @@ class TextualAgentApp(App[None]):
             self._run_status_label = "Run completed"
             self._refresh_run_status()
             self._run_in_progress = False
+            self.active_run_id = None
+            self._update_send_button()
             self.query_one("#status", Static).update("Ready")
             if self._pending_auto_title:
                 await self._refresh_auto_title()
         except Exception as error:
+            self._run_id_ready.set()
+            if run_generation != self._run_generation:
+                return
             await self._remove_agent_thinking()
             self._run_status_label = f"Run failed: {error}"
             self._refresh_run_status()
             self._run_in_progress = False
+            self.active_run_id = None
+            self._update_send_button()
             self.query_one("#status", Static).update(f"Request failed: {error}")
             if self._pending_auto_title:
                 await self._refresh_auto_title(f"Request failed: {error}")
@@ -673,7 +753,7 @@ class TextualAgentApp(App[None]):
         if self.client is None:
             return
         if self._run_in_progress:
-            self.query_one("#status", Static).update("Wait for the current run before starting a new chat")
+            self._confirm_abort_for_navigation(lambda: self._cmd_new(title))
             return
         self.selected_conversation_id = None
         self._pending_conversation_title = title.strip() or None
@@ -686,6 +766,9 @@ class TextualAgentApp(App[None]):
 
     async def _cmd_resume(self, target: str) -> None:
         if self.client is None:
+            return
+        if target and self._run_in_progress:
+            self._confirm_abort_for_navigation(lambda: self._cmd_resume(target))
             return
         self.conversations = await asyncio.to_thread(self.client.list_conversations)
         if not target:
@@ -821,11 +904,87 @@ class TextualAgentApp(App[None]):
             )
 
     async def _cmd_cancel(self, _args: str) -> None:
-        if self.client is not None and self.active_run_id:
-            await asyncio.to_thread(self.client.cancel_run, self.active_run_id)
-            self.query_one("#status", Static).update("Run cancelled")
-        else:
+        if self.client is None or not self._run_in_progress:
             self.query_one("#status", Static).update("No active run")
+            return
+        await self._abort_active_run()
+
+    async def _abort_active_run(self) -> bool:
+        async with self._run_abort_lock:
+            if self.client is None or not self._run_in_progress:
+                return True
+            generation = self._run_generation
+            self._run_abort_in_progress = True
+            self._update_send_button()
+            self._run_status_label = "Stopping agent run…"
+            self._refresh_run_status()
+            self.query_one("#status", Static).update("Stopping agent run…")
+            try:
+                if self.active_run_id is None:
+                    await self._run_id_ready.wait()
+                if generation != self._run_generation:
+                    return not self._run_in_progress
+                if not self._run_in_progress or self.active_run_id is None:
+                    self._run_abort_in_progress = False
+                    self._update_send_button()
+                    return True
+
+                response = await asyncio.to_thread(
+                    self.client.cancel_run, self.active_run_id
+                )
+                if generation != self._run_generation:
+                    return not self._run_in_progress
+                status = response.get("status")
+                if status == "cancelled":
+                    self._run_generation += 1
+                    self._run_in_progress = False
+                    self._run_abort_in_progress = False
+                    self.active_run_id = None
+                    self._run_id_ready.set()
+                    await self._remove_agent_thinking()
+                    self._run_status_label = "Run aborted"
+                    self._refresh_run_status()
+                    self._update_send_button()
+                    self.query_one("#status", Static).update("Run aborted")
+                    return True
+                if status in {"completed", "failed", "expired"}:
+                    self._run_generation += 1
+                    self._run_in_progress = False
+                    self._run_abort_in_progress = False
+                    self.active_run_id = None
+                    self._run_id_ready.set()
+                    await self._remove_agent_thinking()
+                    self._run_status_label = f"Run {status}"
+                    self._refresh_run_status()
+                    self._update_send_button()
+                    self.query_one("#status", Static).update(
+                        f"Run had already {status} before it could be stopped"
+                    )
+                    return True
+                raise ValueError(f"Unexpected run status after stop request: {status}")
+            except Exception as error:
+                if generation != self._run_generation:
+                    return not self._run_in_progress
+                self._run_abort_in_progress = False
+                self._update_send_button()
+                self._run_status_label = "Run remains active"
+                self._refresh_run_status()
+                self.query_one("#status", Static).update(
+                    f"Could not stop run: {error}"
+                )
+                return False
+
+    def _update_send_button(self) -> None:
+        button = self.query_one("#send-button", Button)
+        if self._run_abort_in_progress:
+            button.label = "■ Stopping…"
+            button.disabled = True
+        elif self._run_in_progress:
+            button.label = "■ Stop"
+            button.disabled = False
+        else:
+            button.label = "↑ Send"
+            button.disabled = False
 
     async def _cmd_logout(self, _args: str) -> None:
         if self.client is not None:
@@ -863,14 +1022,20 @@ class TextualAgentApp(App[None]):
         self.call_from_thread(self.query_one("#status", Static).update,
             f"Approve in browser: {url} · code {code}")
 
-    def _on_agent_event(self, event: dict[str, Any]) -> None:
-        self.call_from_thread(self._handle_agent_event, event)
+    def _on_agent_event(self, event: dict[str, Any], run_generation: int | None = None) -> None:
+        self.call_from_thread(self._handle_agent_event, event, run_generation)
 
-    async def _handle_agent_event(self, event: dict[str, Any]) -> None:
+    async def _handle_agent_event(
+        self, event: dict[str, Any], run_generation: int | None = None
+    ) -> None:
+        if run_generation is not None and run_generation != self._run_generation:
+            return
         kind = event.get("type")
         data = event.get("data") if isinstance(event.get("data"), dict) else event
         if event.get("run_id"):
             self.active_run_id = str(event["run_id"])
+            if run_generation is not None:
+                self._run_id_ready.set()
         if kind == "user_message":
             self._assistant_bubble = None
             self._assistant_content = ""
